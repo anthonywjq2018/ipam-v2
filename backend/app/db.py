@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+"""数据库引擎管理。
+
+默认使用本地 SQLite（backend/data/ipam.db，开箱即用）；
+可在引导流程或设置页切换为 MySQL（含自动建库、建表与账号迁移）。
+配置了 MySQL 但连接失败时，自动回退 SQLite，保证系统可用。
+"""
+import threading
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from .settings import APP_DIR, load_config
+
+Base = declarative_base()
+
+DATA_DIR = APP_DIR / "data"
+SQLITE_FILE = DATA_DIR / "ipam.db"
+
+_lock = threading.Lock()
+_state = {"engine": None, "session_factory": None, "ready": False,
+          "error": None, "fallback": False, "current": None}
+
+
+def build_url(storage: dict, with_database: bool = True) -> str:
+    """MySQL 连接 URL。"""
+    url = "mysql+pymysql://{}:{}@{}:{}".format(
+        quote_plus(storage.get("user", "root")),
+        quote_plus(storage.get("password", "")),
+        storage.get("host", "127.0.0.1"),
+        storage.get("port", 3306),
+    )
+    if with_database:
+        url += "/" + storage.get("database", "ipam")
+    return url + "?charset=utf8mb4"
+
+
+def get_engine():
+    return _state["engine"]
+
+
+def get_session_factory():
+    return _state["session_factory"]
+
+
+def is_ready() -> bool:
+    return _state["ready"]
+
+
+def last_error():
+    return _state["error"]
+
+
+def current_storage() -> str:
+    """当前实际使用的存储类型：sqlite / mysql。"""
+    return _state["current"] or "sqlite"
+
+
+def is_fallback() -> bool:
+    """配置了 MySQL 但当前运行在 SQLite 回退模式。"""
+    return _state["fallback"]
+
+
+def _install(engine, current: str, fallback: bool = False):
+    with _lock:
+        old = _state["engine"]
+        _state["engine"] = engine
+        _state["session_factory"] = sessionmaker(
+            bind=engine, autoflush=False, autocommit=False,
+            expire_on_commit=False, future=True,
+        )
+        _state["ready"] = True
+        _state["error"] = None
+        _state["current"] = current
+        _state["fallback"] = fallback
+    if old is not None:
+        try:
+            old.dispose()
+        except Exception:
+            pass
+
+
+def init_mysql_engine(storage: dict, test: bool = True):
+    """创建 MySQL 引擎；test=True 时立即验证连通性。"""
+    engine = create_engine(
+        build_url(storage),
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        pool_size=5,
+        max_overflow=10,
+        future=True,
+    )
+    if test:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    _install(engine, "mysql")
+    return engine
+
+
+def init_sqlite_engine():
+    """创建默认 SQLite 引擎（data/ipam.db）。
+    每个连接开启外键约束,使 ondelete=CASCADE 在数据库层生效。"""
+    from sqlalchemy import event
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        "sqlite:///{}".format(SQLITE_FILE),
+        connect_args={"check_same_thread": False, "timeout": 30},
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    _install(engine, "sqlite")
+    return engine
+
+
+def create_tables():
+    """在当前引擎上建表。"""
+    from . import models  # noqa: F401
+
+    assert _state["engine"] is not None
+    Base.metadata.create_all(bind=_state["engine"])
+
+
+def _migrate_legacy(engine) -> None:
+    """为存量数据库补充新增列（create_all 不会给已有表加列）。"""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    tables = set(insp.get_table_names())
+    stmts = []
+    if "arp_entries" in tables:
+        cols = {c["name"] for c in insp.get_columns("arp_entries")}
+        if "online" not in cols:
+            stmts.append("ALTER TABLE arp_entries ADD COLUMN online "
+                         "BOOLEAN NOT NULL DEFAULT 1")
+        if "last_seen_at" not in cols:
+            stmts.append("ALTER TABLE arp_entries ADD COLUMN last_seen_at DATETIME")
+            stmts.append("UPDATE arp_entries SET last_seen_at = collected_at "
+                         "WHERE last_seen_at IS NULL")
+    if "ip_records" in tables:
+        cols = {c["name"] for c in insp.get_columns("ip_records")}
+        if "extra" not in cols:
+            stmts.append("ALTER TABLE ip_records ADD COLUMN extra TEXT")
+    if not stmts:
+        return
+    with engine.begin() as conn:
+        for s in stmts:
+            conn.execute(text(s))
+
+
+def seed_ip_fields() -> None:
+    """字段定义表为空时写入默认的四个 IP 登记字段。"""
+    from .models import DEFAULT_IP_FIELDS, IpField
+
+    Session = _state["session_factory"]
+    with Session() as db:
+        if db.query(IpField).count() == 0:
+            for i, (key, label) in enumerate(DEFAULT_IP_FIELDS):
+                db.add(IpField(key=key, label=label, enabled=True, sort=i))
+            db.commit()
+
+
+def post_create():
+    """建表后的收尾：存量列迁移 + 默认字段种子。"""
+    assert _state["engine"] is not None
+    _migrate_legacy(_state["engine"])
+    seed_ip_fields()
+
+
+def reinit_sqlite_engine():
+    """恢复备份后重建 SQLite 引擎（旧连接必须先释放再替换文件）。"""
+    eng = _state.get("engine")
+    if eng is not None:
+        try:
+            eng.dispose()
+        except Exception:
+            pass
+    init_sqlite_engine()
+    post_create()
+
+
+def copy_all_data(src_engine, dst_engine, batch: int = 500) -> dict:
+    """把 src 库的全部表数据复制到 dst 库(建好表结构的空库)。
+
+    ORM/Core 级复制:类型转换(日期/布尔/文本)由 SQLAlchemy 方言层处理;
+    按外键依赖序插入(sorted_tables 父表在前),显式保留主键 id;
+    目标任一表非空立即拒绝(防覆盖)。单事务提交,失败整体回滚。
+    返回 {表名: 行数}。
+    """
+    from . import models  # noqa: F401 确保全部表已注册
+    from sqlalchemy import func, select as _sel
+
+    tables = Base.metadata.sorted_tables
+    counts = {}
+    with dst_engine.begin() as dst:
+        for table in tables:  # 目标必须为空
+            if dst.execute(table.select().limit(1)).first() is not None:
+                raise RuntimeError(
+                    "目标库表 {} 已有数据，拒绝覆盖式迁移".format(table.name))
+        for table in tables:
+            with src_engine.connect() as src:
+                rows = [dict(r._mapping) for r in src.execute(table.select())]
+            for i in range(0, len(rows), batch):
+                dst.execute(table.insert(), rows[i:i + batch])
+            got = dst.execute(_sel(func.count()).select_from(table)).scalar()
+            if got != len(rows):
+                raise RuntimeError("表 {} 复制校验失败(应 {} 行,实 {} 行)"
+                                   .format(table.name, len(rows), got))
+            counts[table.name] = len(rows)
+    return counts
+
+
+def seed_admin() -> bool:
+    """用户表为空时创建初始管理员 admin / Admin@123。返回是否创建。"""
+    from .models import User
+    from .security import hash_password
+
+    Session = _state["session_factory"]
+    with Session() as db:
+        if db.query(User).count() == 0:
+            db.add(User(
+                username="admin",
+                password_hash=hash_password("Admin@123"),
+                must_change_password=True,
+                display_name="Administrator",
+            ))
+            db.commit()
+            return True
+    return False
+
+
+def migrate_user(user) -> None:
+    """把指定用户（含已修改的密码）迁移到当前引擎，用于切换存储方案。"""
+    from .models import User
+
+    Session = _state["session_factory"]
+    with Session() as db:
+        target = db.query(User).filter(User.username == user.username).first()
+        if target is None:
+            db.add(User(
+                username=user.username,
+                password_hash=user.password_hash,
+                must_change_password=user.must_change_password,
+                display_name=user.display_name,
+            ))
+        else:
+            target.password_hash = user.password_hash
+            target.must_change_password = user.must_change_password
+            target.display_name = user.display_name
+        db.commit()
+
+
+def startup_from_config() -> bool:
+    """进程启动时按配置连接数据库；MySQL 失败自动回退 SQLite。"""
+    cfg = load_config()
+    storage = cfg.get("storage") or {"type": "sqlite"}
+    if storage.get("type") == "mysql":
+        try:
+            init_mysql_engine(storage, test=True)
+            create_tables()
+            post_create()
+            seed_admin()
+            return True
+        except Exception as e:  # MySQL 不可用 -> 回退 SQLite
+            with _lock:
+                _state["error"] = str(e)
+            try:
+                init_sqlite_engine()
+                create_tables()
+                post_create()
+                seed_admin()
+                _state["fallback"] = True
+                return True
+            except Exception:
+                _state["ready"] = False
+                return False
+    try:
+        init_sqlite_engine()
+        create_tables()
+        post_create()
+        seed_admin()
+        return True
+    except Exception as e:
+        with _lock:
+            _state["error"] = str(e)
+            _state["ready"] = False
+        return False
+
+
+def get_db():
+    from .errors import ApiError
+
+    Session = _state["session_factory"]
+    if Session is None:
+        raise ApiError(503, "DB_NOT_READY", "数据库尚未初始化，请重新启动服务")
+    db = Session()
+    try:
+        yield db
+    finally:
+        db.close()

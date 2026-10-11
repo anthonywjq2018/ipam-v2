@@ -1,0 +1,950 @@
+# -*- coding: utf-8 -*-
+"""离线端到端测试：SQLite 替代 MySQL，验证 登录/强制改密/子网/网格/登记 全链路。
+
+运行：python test_offline.py（不依赖 MySQL，不影响 config.json）
+"""
+import sys
+from datetime import datetime
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app import db as dbmod
+from app.main import app
+from app.security import hash_password
+from app.settings import load_config, save_config
+
+STATE = {}
+
+
+def _setup_sqlite():
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    # 与生产一致:开启外键约束,使 ondelete=CASCADE 生效
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False,
+                           expire_on_commit=False, future=True)
+    dbmod._state.update(engine=engine, session_factory=factory,
+                        ready=True, error=None)
+    dbmod.Base.metadata.create_all(engine)
+    dbmod.seed_ip_fields()
+    with factory() as s:
+        from app.models import User
+        s.add(User(username="admin", password_hash=hash_password("Admin@123"),
+                   must_change_password=True, display_name="Administrator"))
+        s.commit()
+    # 测试环境：选择 sqlite 存储时不创建真实文件库，复用内存引擎
+    dbmod.init_sqlite_engine = lambda: dbmod._state["engine"]
+
+
+def _seed_fake_arp():
+    """绕过 SSH，直接写入两条模拟 ARP 表项。"""
+    from datetime import datetime
+    from app.models import ArpEntry, Switch
+    with dbmod._state["session_factory"]() as s:
+        sw = s.query(Switch).first()
+        s.add_all([
+            ArpEntry(switch_id=sw.id, ip="192.168.1.10",
+                     mac="548998b63f1a", vlan="10", interface="GE1/0/1",
+                     collected_at=datetime.now()),
+            ArpEntry(switch_id=sw.id, ip="192.168.1.11",
+                     mac="548998b63f1b", vlan="10", interface="GE1/0/2",
+                     collected_at=datetime.now()),
+        ])
+        s.commit()
+
+
+def run():
+    from fastapi.testclient import TestClient
+
+    failures = []
+
+    def check(name, cond, extra=""):
+        print(("  PASS  " if cond else "  FAIL  ") + name + (" " + extra if extra else ""))
+        if not cond:
+            failures.append(name)
+
+    orig_chosen = load_config().get("storage_chosen")
+
+    with TestClient(app) as client:  # lifespan: 仅生成密钥, 无 db 配置
+        _setup_sqlite()
+
+        _cfg = load_config()
+        _cfg["storage_chosen"] = False
+        save_config(_cfg)
+
+        r = client.get("/api/setup/status")
+        check("status 200", r.status_code == 200, r.text[:80])
+
+        r = client.post("/api/auth/login",
+                        json={"username": "admin", "password": "wrong"})
+        check("login wrong pw -> 401", r.status_code == 401, r.text[:60])
+
+        r = client.post("/api/auth/login",
+                        json={"username": "admin", "password": "Admin@123"})
+        check("login ok", r.status_code == 200 and r.json()["must_change_password"] is True)
+        tok = r.json()["token"]
+        H = {"Authorization": "Bearer " + tok}
+
+        r = client.get("/api/subnets", headers=H)
+        check("biz blocked before pwd change -> 403",
+              r.status_code == 403 and r.json().get("code") == "PWD_CHANGE_REQUIRED")
+
+        r = client.post("/api/auth/change-password", headers=H,
+                        json={"old_password": "Admin@123", "new_password": "short"})
+        check("weak new pw -> 400", r.status_code == 400, r.text[:60])
+
+        r = client.post("/api/auth/change-password", headers=H,
+                        json={"old_password": "Admin@123", "new_password": "Admin@456"})
+        check("change pwd ok", r.status_code == 200)
+
+        # —— 新流程：改密后、选择存储方案前，业务接口应被拦截 ——
+        r = client.get("/api/subnets", headers=H)
+        check("biz blocked before storage choice", r.status_code == 403, r.text[:60])
+        r = client.post("/api/setup/storage", json={"type": "sqlite"}, headers=H)
+        check("choose sqlite storage", r.status_code == 200, r.text[:60])
+
+        r = client.get("/api/subnets", headers=H)
+        check("biz ok after pwd change", r.status_code == 200)
+
+        r = client.post("/api/subnets", headers=H, json={
+            "name": "办公网", "cidr": "192.168.1.3/24", "gateway": "192.168.1.1",
+            "description": "测试子网"})
+        check("create subnet (auto-align .0)", r.status_code in (200, 201), r.text[:80])
+
+        r = client.post("/api/subnets", headers=H,
+                        json={"name": "重复", "cidr": "192.168.1.0/24"})
+        check("duplicate cidr -> 400", r.status_code == 400)
+
+        r = client.post("/api/subnets", headers=H,
+                        json={"name": "过大", "cidr": "10.0.0.0/8"})
+        check("mask out of range -> 400", r.status_code == 400)
+
+        r = client.put("/api/subnets/1", headers=H, json={
+            "name": "办公网（改）", "cidr": "192.168.1.0/24",
+            "gateway": "192.168.1.1", "description": "编辑后的描述"})
+        check("update subnet (PUT)", r.status_code == 200, r.text[:80])
+
+        r = client.put("/api/subnets/1", headers=H, json={
+            "name": "X", "cidr": "192.168.2.0/24"})
+        check("update subnet cidr immutable -> 400", r.status_code == 400)
+
+        r = client.post("/api/switches", headers=H, json={
+            "name": "SW-Core", "ip": "10.255.0.2", "vendor": "huawei",
+            "username": "netops", "password": "Ssh@Pass1"})
+        check("create switch", r.status_code in (200, 201), r.text[:80])
+        swid = r.json()["id"]
+
+        _seed_fake_arp()
+
+        r = client.get("/api/subnets/1/grid", headers=H)
+        g = r.json()
+
+        r = client.get("/api/subnets/tree", headers=H)
+        tree = r.json()
+        sw0 = tree["switches"][0]
+        check("tree by switch", r.status_code == 200
+              and sw0["name"] == "SW-Core"
+              and sw0["vlans"][0]["vlan"] == "10"
+              and sw0["vlans"][0]["subnets"][0]["cidr"] == "192.168.1.0/24",
+              r.text[:100])
+        check("tree covered, no orphan", tree["orphan_subnets"] == []
+              and sw0["vlans"][0]["count"] == 2)
+
+        cells = {c["ip"]: c for b in g["blocks"] for c in b["cells"]}
+        check("grid 200 & 256 cells", r.status_code == 200
+              and sum(len(b["cells"]) for b in g["blocks"]) == 256)
+        check("grid nav flows", any(
+            f["switch"] == "SW-Core" and f["vlan"] == "10"
+            and f["subnet"] == 1 and f["count"] == 2
+            for f in g["nav"]["flows"]), str(g["nav"]["flows"]))
+        check(".0 is special", cells["192.168.1.0"]["status"] == "special")
+        check(".255 is special", cells["192.168.1.255"]["status"] == "special")
+        check(".10 in_use with arp", cells["192.168.1.10"]["status"] == "in_use"
+              and cells["192.168.1.10"]["arp"][0]["mac"] == "548998b63f1a")
+        check(".1 gateway mark", cells["192.168.1.1"]["is_gateway"] is True)
+        check(".50 free", cells["192.168.1.50"]["status"] == "free")
+
+        r = client.patch("/api/subnets/1/ips/192.168.1.50", headers=H,
+                         json={"status": "reserved", "hostname": "web-01",
+                               "description": "门户网站"})
+        check("patch ip -> reserved", r.status_code == 200, r.text[:80])
+
+        r = client.get("/api/subnets/1/grid", headers=H)
+        cells = {c["ip"]: c for b in r.json()["blocks"] for c in b["cells"]}
+        check(".50 reserved after patch",
+              cells["192.168.1.50"]["status"] == "reserved")
+
+        r = client.get("/api/subnets/1/export", headers=H)
+        check("csv export", r.status_code == 200 and "192.168.1.10" in r.text)
+
+        r = client.get("/api/switches/%d/entries" % swid, headers=H)
+        check("switch entries list", r.status_code == 200
+              and r.json()["total"] == 2)
+        r = client.get("/api/switches/%d/entries?keyword=192.168.1.1" % swid,
+                       headers=H)
+        j = r.json()
+        check("entries keyword by ip (no concat)",
+              r.status_code == 200 and j["total"] == 2
+              and all("192.168.1.1" in x["ip"] for x in j["items"]),
+              str(j.get("total")))
+        r = client.get("/api/switches/%d/entries?keyword=548998" % swid,
+                       headers=H)
+        check("entries keyword by mac prefix",
+              r.status_code == 200 and r.json()["total"] == 2)
+
+        # —— 历史保留：采集 upsert 不删除，消失的地址标记离线 ——
+        from app.models import Switch as _Switch
+        from app.routers.switches import _apply_arp_upsert
+
+        with dbmod._state["session_factory"]() as sdb:
+            sw = sdb.query(_Switch).first()
+            stat = _apply_arp_upsert(sdb, sw, [
+                {"ip": "192.168.1.10", "mac": "548998b63f1a", "vlan": "10", "interface": "GE1/0/1"},
+                {"ip": "192.168.1.12", "mac": "548998b63f1c", "vlan": "10", "interface": "GE1/0/3"},
+            ], datetime.now())
+            sdb.commit()
+        check("upsert keeps missing ip offline", stat["online"] == 2
+              and stat["offline"] == 1 and stat["total"] == 3, str(stat))
+
+        r = client.get("/api/subnets/1/grid", headers=H)
+        cells = {c["ip"]: c for b in r.json()["blocks"] for c in b["cells"]}
+        check("offline cell status", cells["192.168.1.11"]["status"] == "offline"
+              and cells["192.168.1.10"]["status"] == "in_use"
+              and cells["192.168.1.12"]["status"] == "in_use",
+              cells["192.168.1.11"]["status"])
+
+        with dbmod._state["session_factory"]() as sdb:
+            sw = sdb.query(_Switch).first()
+            stat = _apply_arp_upsert(sdb, sw, [
+                {"ip": "192.168.1.11", "mac": "548998b63f1b", "vlan": "10", "interface": "GE1/0/2"},
+            ], datetime.now())
+            sdb.commit()
+        check("revive offline ip", stat["online"] == 1 and stat["offline"] == 2, str(stat))
+
+        # —— IP 冲突检测 + MAC 厂商识别（OUI） ——
+        from app.oui import vendor_of
+        check("oui known vendors", vendor_of("54:89:98:B6:3F:1A") == "华为"
+              and vendor_of("00-00-0C-11-22-33") == "思科"
+              and vendor_of("00E04CaaBBCC") is not None,
+              str((vendor_of("548998B63F1A"), vendor_of("00000C112233"))))
+        check("oui bad input -> None", vendor_of("") is None
+              and vendor_of(None) is None and vendor_of("xyz") is None)
+
+        r = client.post("/api/switches", headers=H, json={
+            "name": "SW-Access", "ip": "10.255.0.3", "vendor": "h3c",
+            "username": "netops", "password": "Ssh@Pass1"})
+        sw2id = r.json()["id"]
+        with dbmod._state["session_factory"]() as sdb:
+            # SW-Core 的 .10 恢复在线,再由 SW-Access 用不同 MAC 上报同一 IP → 冲突
+            _apply_arp_upsert(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), [
+                {"ip": "192.168.1.10", "mac": "548998b63f1a",
+                 "vlan": "10", "interface": "GE1/0/1"},
+                {"ip": "192.168.1.11", "mac": "548998b63f1b",
+                 "vlan": "10", "interface": "GE1/0/2"},
+            ], datetime.now())
+            sw2 = sdb.get(_Switch, sw2id)
+            _apply_arp_upsert(sdb, sw2, [
+                {"ip": "192.168.1.10", "mac": "00000c112233",
+                 "vlan": "10", "interface": "GE1/0/9"},
+            ], datetime.now())
+            sdb.commit()
+
+        r = client.get("/api/subnets/1/grid", headers=H)
+        g4 = r.json()
+        cells = {c["ip"]: c for b in g4["blocks"] for c in b["cells"]}
+        check("conflict cell flagged", cells["192.168.1.10"]["conflict"] is True
+              and g4["totals"]["conflicts"] == 1,
+              str(g4["totals"]))
+        check("no false conflict", cells["192.168.1.11"]["conflict"] is False
+              and cells["192.168.1.12"]["conflict"] is False)
+        check("grid arp vendor attached",
+              any(a.get("vendor") == "华为" for a in cells["192.168.1.10"]["arp"])
+              and any(a.get("vendor") == "思科" for a in cells["192.168.1.10"]["arp"]),
+              str(cells["192.168.1.10"]["arp"]))
+
+        r = client.get("/api/switches/%d/entries" % swid, headers=H)
+        it = [i for i in r.json()["items"] if i["ip"] == "192.168.1.10"][0]
+        check("arp entries conflict+vendor", it["conflict"] is True
+              and it["vendor"] == "华为", str(it))
+        r = client.get("/api/switches/%d/entries" % sw2id, headers=H)
+        it2 = r.json()["items"][0]
+        check("second switch conflict too", it2["conflict"] is True
+              and it2["vendor"] == "思科", str(it2))
+
+        r = client.get("/api/subnets/1/export", headers=H)
+        check("csv conflict+vendor columns", "冲突" in r.text
+              and "厂商" in r.text and "⚠ 冲突" in r.text and "思科" in r.text)
+
+        # 清理:删除冲突对端交换机,冲突标记应随之消失
+        r = client.delete("/api/switches/%d" % sw2id, headers=H)
+        check("cleanup conflict switch", r.status_code == 200)
+        r = client.get("/api/subnets/1/grid", headers=H)
+        cells = {c["ip"]: c for b in r.json()["blocks"] for c in b["cells"]}
+        check("conflict cleared after cleanup",
+              cells["192.168.1.10"]["conflict"] is False
+              and r.json()["totals"]["conflicts"] == 0)
+
+        # —— 设备时间线:采集 upsert 自动记录 上线/离线/MAC 变更 事件 ——
+        r = client.get("/api/timeline?ip=192.168.1.10", headers=H)
+        evs = [i["event"] for i in r.json().get("items", [])]
+        check("timeline events recorded", r.status_code == 200
+              and "online" in evs and "offline" in evs, str(evs))
+
+        with dbmod._state["session_factory"]() as sdb:
+            _apply_arp_upsert(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), [
+                {"ip": "192.168.1.10", "mac": "00000c112233",
+                 "vlan": "10", "interface": "GE1/0/1"},
+            ], datetime.now())
+            sdb.commit()
+        r = client.get("/api/timeline?ip=192.168.1.10", headers=H)
+        top = (r.json().get("items") or [{}])[0]
+        check("timeline mac_change with vendors",
+              top.get("event") == "mac_change"
+              and top.get("old_mac") == "548998b63f1a"
+              and top.get("old_vendor") == "华为"
+              and top.get("vendor") == "思科", str(top))
+        r = client.get("/api/timeline?ip=not-an-ip", headers=H)
+        check("timeline bad ip -> 400", r.status_code == 400)
+
+        # —— 仪表盘运行告警:IP 冲突 + 已登记设备离线 ——
+        # 此刻 .11 已被上一轮 upsert 置为离线(曾有 ARP 历史),给它登记 → 应产生离线告警
+        r = client.patch("/api/subnets/1/ips/192.168.1.11", headers=H,
+                         json={"status": "registered", "hostname": "打印机-301"})
+        r = client.post("/api/switches", headers=H, json={
+            "name": "SW-Alert", "ip": "10.255.0.4", "vendor": "huawei",
+            "username": "netops", "password": "Ssh@Pass1"})
+        sw3id = r.json()["id"]
+        with dbmod._state["session_factory"]() as sdb:
+            _apply_arp_upsert(sdb, sdb.get(_Switch, sw3id), [
+                {"ip": "192.168.1.10", "mac": "001882cafe01",
+                 "vlan": "10", "interface": "GE1/0/1"},
+            ], datetime.now())
+            sdb.commit()
+
+        r = client.get("/api/stats/alerts", headers=H)
+        al = r.json()
+        check("alerts conflict + offline counts",
+              al["counts"]["conflicts"] == 1 and al["counts"]["offline"] >= 1
+              and any(x["ip"] == "192.168.1.11" for x in al["offline"]),
+              str(al["counts"]))
+        off11 = [x for x in al["offline"] if x["ip"] == "192.168.1.11"][0]
+        check("offline alert detail", off11["hostname"] == "打印机-301"
+              and off11["last_seen_at"] and off11["offline_hours"] is not None
+              and off11["subnet"]["id"] == 1, str(off11))
+        c0 = al["conflicts"][0]
+        check("conflict alert detail", c0["ip"] == "192.168.1.10"
+              and len(c0["macs"]) == 2
+              and {m["vendor"] for m in c0["macs"]} == {"华为", "思科"}
+              and c0["subnet"]["id"] == 1, str(c0))
+        client.delete("/api/switches/%d" % sw3id, headers=H)
+
+        # —— 仪表盘设备上下线通知:最近 7 天 + 分页 ——
+        r = client.get("/api/stats/notifications?page=1&size=50", headers=H)
+        nt = r.json()
+        evs = nt.get("items") or []
+        check("notifications online/offline events",
+              len(evs) > 0 and nt["total"] >= len(evs)
+              and all(x["event"] in ("online", "offline") for x in evs)
+              and all(x["switch_name"] and x["occurred_at"] for x in evs)
+              and evs[0]["occurred_at"] >= evs[-1]["occurred_at"],  # 新事件在前
+              "total=%s len=%s" % (nt.get("total"), len(evs)))
+        off11 = [x for x in evs if x["ip"] == "192.168.1.11" and x["event"] == "offline"]
+        check("notification offline remark + subnet",
+              off11 and off11[0]["remark"] == "打印机-301"
+              and off11[0]["subnet"]["id"] == 1, str(off11[:1]))
+        r = client.get("/api/stats/notifications?page=1&size=1", headers=H)
+        nt1 = r.json()
+        check("notifications pagination",
+              len(nt1["items"]) == 1 and nt1["pages"] == nt1["total"]
+              and nt1["items"][0]["ip"] == evs[0]["ip"], str(nt1.get("pages")))
+        r = client.get("/api/stats/notifications?page=2&size=1", headers=H)
+        check("notifications page 2 offset",
+              r.json()["items"][0]["ip"] == evs[1]["ip"])
+        # 超过 7 天的事件不展示
+        from datetime import timedelta
+        from app.models import ArpEvent as _Ev
+        with dbmod._state["session_factory"]() as sdb:
+            sdb.add(_Ev(ip="192.168.1.99", event="online", mac="548998b63f99",
+                        switch_id=swid, switch_name="SW-Core",
+                        occurred_at=datetime.now() - timedelta(days=10)))
+            sdb.commit()
+        r = client.get("/api/stats/notifications?page=1&size=50", headers=H)
+        old_total = r.json()["total"]
+        check("notifications 7-day window filters old event",
+              old_total == nt["total"]
+              and all(x["ip"] != "192.168.1.99" for x in r.json()["items"]),
+              "old=%s new=%s" % (nt["total"], old_total))
+
+        # —— MAC 换 IP 检测 + 手动确认（一次性交换机,不污染主线数据） ——
+        r = client.post("/api/switches", headers=H, json={
+            "name": "SW-MC", "ip": "10.255.0.5", "vendor": "huawei",
+            "username": "netops", "password": "Ssh@Pass1"})
+        swmc = r.json()["id"]
+        with dbmod._state["session_factory"]() as sdb:
+            stat = _apply_arp_upsert(sdb, sdb.get(_Switch, swmc), [
+                {"ip": "192.168.1.12", "mac": "548998b63f1c",
+                 "vlan": "10", "interface": "GE1/0/3"},
+            ], datetime.now())  # SW-MC 上线 .12
+            sdb.commit()
+        with dbmod._state["session_factory"]() as sdb:
+            stat = _apply_arp_upsert(sdb, sdb.get(_Switch, swmc), [
+                {"ip": "192.168.1.14", "mac": "548998b63f1c",
+                 "vlan": "10", "interface": "GE1/0/3"},
+            ], datetime.now())  # 同一 MAC 挪到 .14,.12 翻离线
+            sdb.commit()
+        check("mac-ip change detected on upsert", stat["ip_changes"] == 1, str(stat))
+        r = client.get("/api/stats/mac-changes", headers=H)
+        mc = r.json()
+        hit = [x for x in mc["items"] if x["old_ip"] == "192.168.1.12"
+               and x["new_ip"] == "192.168.1.14"]
+        check("mac-change pending item detail",
+              hit and hit[0]["mac"] == "548998b63f1c"
+              and hit[0]["vendor"] == "华为"
+              and hit[0]["switch_name"] == "SW-MC"
+              and hit[0]["confirmed"] is False
+              and hit[0]["subnet"]["id"] == 1, str(hit[:1]))
+        cid = hit[0]["id"]
+        r = client.post("/api/stats/mac-changes/%d/confirm" % cid, headers=H)
+        check("mac-change confirm ok", r.status_code == 200 and r.json()["ok"])
+        r = client.get("/api/stats/mac-changes", headers=H)
+        check("confirmed item leaves pending list",
+              all(x["id"] != cid for x in r.json()["items"]))
+        r = client.get("/api/stats/mac-changes?show_all=1", headers=H)
+        done = [x for x in r.json()["items"] if x["id"] == cid]
+        check("confirmed item kept in audit list",
+              done and done[0]["confirmed"] is True and done[0]["confirmed_by"] == "admin",
+              str(done[:1]))
+        r = client.post("/api/stats/mac-changes/99999/confirm", headers=H)
+        check("mac-change confirm 404", r.status_code == 404)
+        client.delete("/api/switches/%d" % swmc, headers=H)
+
+        # —— 字段管理 ——
+        r = client.get("/api/fields", headers=H)
+        fitems = r.json()["items"]
+        check("default 4 fields", r.status_code == 200 and len(fitems) == 4
+              and [f["key"] for f in fitems] ==
+              ["room", "person", "department", "terminal_type"], str(fitems))
+
+        r = client.patch("/api/subnets/1/ips/192.168.1.50", headers=H,
+                         json={"status": "reserved", "hostname": "web-01",
+                               "fields": {"room": "301", "person": "张三"}})
+        check("patch ip with fields", r.status_code == 200, r.text[:60])
+        r = client.get("/api/subnets/1/grid", headers=H)
+        g3 = r.json()
+        cells = {c["ip"]: c for b in g3["blocks"] for c in b["cells"]}
+        check("grid record fields resolved",
+              (cells["192.168.1.50"]["record"]["fields"] or {}).get("room") == "301"
+              and len(g3["fields"]) == 4, str(cells["192.168.1.50"]["record"]))
+
+        r = client.get("/api/subnets/1/export", headers=H)
+        check("csv includes field columns", r.status_code == 200
+              and "房间号" in r.text and "301" in r.text)
+
+        r = client.post("/api/fields", headers=H, json={"label": "资产编号"})
+        check("create field", r.status_code == 200, r.text[:60])
+        fid = r.json()["id"]
+        r = client.put("/api/fields/%d" % fid, headers=H,
+                       json={"label": "资产编号（扩展）", "enabled": False})
+        check("update field", r.status_code == 200)
+        r = client.get("/api/fields", headers=H)
+        fmap = {f["id"]: f for f in r.json()["items"]}
+        check("field updated state", fmap[fid]["label"] == "资产编号（扩展）"
+              and fmap[fid]["enabled"] is False)
+        r = client.delete("/api/fields/%d" % fid, headers=H)
+        check("delete field", r.status_code == 200
+              and len(client.get("/api/fields", headers=H).json()["items"]) == 4)
+
+        # —— 定时采集配置 ——
+        r = client.post("/api/setup/scheduler", headers=H,
+                        json={"enabled": True, "interval_min": 5})
+        ok_sched = r.status_code == 200 and r.json()["scheduler"]["enabled"] is True
+        client.post("/api/setup/scheduler", headers=H,
+                    json={"enabled": False, "interval_min": 30})  # 立即还原
+        check("save scheduler config", ok_sched, r.text[:80])
+
+        # —— 采集后自动创建子网 ——
+        from app.routers.switches import auto_create_subnets
+
+        def _fake_entries():
+            return [
+                {"ip": "172.16.5.1", "mac": "", "vlan": "50", "interface": "Vlanif50"},
+                {"ip": "172.16.5.10", "mac": "", "vlan": "50", "interface": "GE1/0/1"},
+                {"ip": "172.16.6.20", "mac": "", "vlan": "60", "interface": "GE1/0/2"},
+                {"ip": "172.16.6.21", "mac": "", "vlan": "61", "interface": "GE1/0/3"},
+                {"ip": "192.168.1.77", "mac": "", "vlan": "10", "interface": "GE1/0/4"},
+            ]
+
+        with dbmod._state["session_factory"]() as sdb:
+            n1 = auto_create_subnets(sdb, _fake_entries(), "SW-Core")
+            sdb.commit()
+            n2 = auto_create_subnets(sdb, _fake_entries(), "SW-Core")  # 幂等
+            sdb.commit()
+        check("auto create skips covered nets", n1 == 2, str(n1))  # 192.168.1.0/24 已存在
+        check("auto create idempotent", n2 == 0, str(n2))
+
+        r = client.get("/api/subnets", headers=H)
+        items = {x["cidr"]: x for x in r.json()["items"]}
+        check("auto subnets present", {"172.16.5.0/24", "172.16.6.0/24"} <= set(items))
+        check("single-vlan name + gw inferred",
+              items["172.16.5.0/24"]["name"] == "VLAN 50 · 自动发现"
+              and items["172.16.5.0/24"]["gateway"] == "172.16.5.1",
+              str(items.get("172.16.5.0/24")))
+        check("multi-vlan name", items["172.16.6.0/24"]["name"] == "自动发现 · 172.16.6.0/24"
+              and items["172.16.6.0/24"]["gateway"] is None)
+
+        # 之前自动创建、网关留空的子网,后续采集携带 Vlanif 表项时补填网关
+        with dbmod._state["session_factory"]() as sdb:
+            n3 = auto_create_subnets(sdb, [
+                {"ip": "172.16.6.1", "mac": "", "vlan": "60", "interface": "Vlanif60"},
+                {"ip": "172.16.6.20", "mac": "", "vlan": "60", "interface": "GE1/0/2"},
+            ], "SW-Core")
+            sdb.commit()
+        r = client.get("/api/subnets", headers=H)
+        items = {x["cidr"]: x for x in r.json()["items"]}
+        check("gateway backfilled on covered auto subnet",
+              n3 == 0 and items["172.16.6.0/24"]["gateway"] == "172.16.6.1",
+              str(items["172.16.6.0/24"]))
+
+        r = client.get("/api/subnets/%d/grid" % items["172.16.5.0/24"]["id"], headers=H)
+        check("auto subnet grid ready", r.status_code == 200
+              and sum(len(b["cells"]) for b in r.json()["blocks"]) == 256)
+
+        # 多子网并存时,老子网的网格不能被其他子网干扰(块数/用量保持自身)
+        r = client.get("/api/subnets/1/grid", headers=H)
+        g2 = r.json()
+        check("subnet1 grid intact with multiple subnets",
+              len(g2["blocks"]) == 1 and g2["totals"]["usable"] == 254
+              and g2["totals"]["used"] >= 3, str(g2["totals"]))
+
+        # —— 端口视图 + 接线表 ——
+        from app.routers.switches import _apply_details
+        with dbmod._state["session_factory"]() as sdb:
+            _apply_details(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), {
+                "ports": [
+                    {"ifname": "GE1/0/1", "link": "up", "pvid": "10"},
+                    {"ifname": "GE1/0/2", "link": "down", "pvid": "20"},
+                    {"ifname": "GE1/0/24", "link": "up", "pvid": ""},
+                ],
+                "macs": [
+                    {"mac": "00000c112233", "vlan": "10", "ifname": "GE1/0/1"},
+                    {"mac": "548998b63f1a", "vlan": "10", "ifname": "GE1/0/1"},
+                ],
+                "lldp": [
+                    {"ifname": "GE1/0/24", "neighbor_name": "SW-Up",
+                     "neighbor_port": "GE1/0/1"},
+                ],
+            }, datetime.now())
+            sdb.commit()
+        r = client.get("/api/switches/%d/ports" % swid, headers=H)
+        pr = r.json()
+        by_name = {p["ifname"]: p for p in pr["ports"]}
+        check("ports view totals", r.status_code == 200
+              and pr["totals"] == {"ports": 3, "up": 2, "lldp": 1, "macs": 2},
+              str(pr.get("totals")))
+        g1 = by_name["GE1/0/1"]
+        with_ip = [m for m in g1["macs"] if m["ips"]]
+        check("wiring mac -> ip with vendor", g1["mac_count"] == 2
+              and len(with_ip) == 1
+              and with_ip[0]["ips"][0]["ip"] == "192.168.1.10"
+              and with_ip[0]["ips"][0]["online"] is True
+              and with_ip[0]["vendor"] == "思科", str(with_ip))
+        check("lldp neighbor shown", by_name["GE1/0/24"]["lldp"][0]["name"] == "SW-Up"
+              and by_name["GE1/0/2"]["link"] == "down")
+
+        # —— 端口备注:设置 / 展示 / 采集中保留 / 清空 ——
+        r = client.put("/api/switches/%d/ports/note" % swid, headers=H,
+                       json={"ifname": "GE1/0/1", "remark": "301 室 AP 上联"})
+        check("port note set", r.status_code == 200 and r.json()["ok"])
+        # 再次采集(端口表全删重建)后备注仍在
+        with dbmod._state["session_factory"]() as sdb:
+            chg = _apply_details(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), {
+                "ports": [
+                    {"ifname": "GE1/0/1", "link": "up", "pvid": "10"},
+                    {"ifname": "GE1/0/2", "link": "down", "pvid": "20"},
+                    {"ifname": "GE1/0/24", "link": "up", "pvid": ""},
+                ],
+                "macs": [], "lldp": [],
+            }, datetime.now())
+            sdb.commit()
+        check("port re-apply no false link events", chg == 0, str(chg))
+        r = client.get("/api/switches/%d/ports" % swid, headers=H)
+        by_name = {p["ifname"]: p for p in r.json()["ports"]}
+        check("port note survives re-apply",
+              by_name["GE1/0/1"]["remark"] == "301 室 AP 上联"
+              and by_name["GE1/0/2"]["remark"] == "")
+
+        # —— 端口状态变化:down→up 记事件并入告警 ——
+        with dbmod._state["session_factory"]() as sdb:
+            chg = _apply_details(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), {
+                "ports": [
+                    {"ifname": "GE1/0/1", "link": "up", "pvid": "10"},
+                    {"ifname": "GE1/0/2", "link": "up", "pvid": "20"},   # down → up
+                    {"ifname": "GE1/0/24", "link": "down", "pvid": ""},  # up → down
+                ],
+                "macs": [], "lldp": [],
+            }, datetime.now())
+            sdb.commit()
+        check("port link changes detected", chg == 2, str(chg))
+        r = client.get("/api/stats/alerts", headers=H)
+        al2 = r.json()
+        check("alerts include port events",
+              al2["counts"]["port_events"] == 2
+              and {x["ifname"] for x in al2["port_events"]} == {"GE1/0/2", "GE1/0/24"}
+              and all(x["occurred_at"] for x in al2["port_events"]),
+              str(al2["counts"]))
+        pev = [x for x in al2["port_events"] if x["ifname"] == "GE1/0/1"]
+        check("port event carries remark",
+              not pev,  # GE1/0/1 未变化不应出现
+              str(pev))
+        # 清空备注
+        r = client.put("/api/switches/%d/ports/note" % swid, headers=H,
+                       json={"ifname": "GE1/0/1", "remark": ""})
+        r = client.get("/api/switches/%d/ports" % swid, headers=H)
+        by_name = {p["ifname"]: p for p in r.json()["ports"]}
+        check("port note cleared", by_name["GE1/0/1"]["remark"] == "")
+
+        # —— CSV 批量导入 ——
+        csv_data = ("IP,状态,主机名,描述,房间号,使用人\n"
+                    "192.168.1.60,已登记,PC-60,测试导入,301,王五\n"
+                    "192.168.1.61,已保留,,保留地址,,\n"
+                    "999.9.9.9,已登记,坏行,,,\n")
+        r = client.post("/api/subnets/import", headers=H,
+                        files={"file": ("import.csv", csv_data.encode("utf-8"),
+                                        "text/csv")})
+        im = r.json()
+        check("csv import counts", r.status_code == 200 and im["ok"] == 2
+              and len(im["failed"]) == 1, str(im))
+        r = client.get("/api/subnets/1/grid", headers=H)
+        cells = {c["ip"]: c for b in r.json()["blocks"] for c in b["cells"]}
+        check("csv import values landed",
+              cells["192.168.1.60"]["status"] == "registered"
+              and (cells["192.168.1.60"]["record"]["fields"] or {}).get("room") == "301"
+              and (cells["192.168.1.60"]["record"]["fields"] or {}).get("person") == "王五"
+              and cells["192.168.1.61"]["status"] == "reserved",
+              str(cells["192.168.1.60"].get("record")))
+
+        # —— 全局搜索 ——
+        r = client.get("/api/search?q=192.168.1.6", headers=H)
+        hits = {i["ip"] for i in r.json()["items"]}
+        check("search by ip prefix", r.status_code == 200
+              and {"192.168.1.60", "192.168.1.61"} <= hits, str(hits))
+        r = client.get("/api/search?q=王五", headers=H)
+        items = r.json()["items"]
+        hits = {i["ip"] for i in items}
+        check("search by field value", "192.168.1.60" in hits
+              and any(i.get("matched_field") for i in items), str(hits))
+        r = client.get("/api/search?q=548998", headers=H)
+        hits = {i["ip"] for i in r.json()["items"]}
+        check("search by mac", len(hits) >= 1, str(hits))
+
+        # 清理导入的登记,保持后续断言环境
+        for _ip in ("192.168.1.60", "192.168.1.61"):
+            client.patch("/api/subnets/1/ips/%s" % _ip, headers=H,
+                         json={"status": "free"})
+
+        r = client.get("/api/stats", headers=H)
+        check("stats 200", r.status_code == 200 and r.json()["totals"]["used"] >= 3,
+              r.text[:100])
+
+        r = client.get("/api/subnets/1/grid", headers=None)
+        check("grid without token -> 401", r.status_code == 401)
+
+        r = client.get("/api/switches/%d/logs" % swid, headers=H)
+        check("logs endpoint", r.status_code == 200)
+
+        # —— 数据治理:明细 / 登记率 / 离线超期 / 导出(须在级联删交换机之前) ——
+        r = client.get("/api/governance/stats?days=30", headers=H)
+        gs = r.json()
+        t = gs["totals"]
+        check("governance stats totals",
+              r.status_code == 200 and t["devices"] >= 3
+              and t["registered"] >= 1
+              and t["devices"] == t["registered"] + t["unregistered"]
+              and t["online"] + t["offline"] == t["devices"]
+              and 0 <= t["rate"] <= 100
+              and len(gs["subnets"]) >= 1
+              and all("rate" in d for d in gs["subnets"]), str(t))
+        r = client.get("/api/governance/ips?reg=no&size=5", headers=H)
+        gi = r.json()
+        check("governance ips unregistered filter",
+              gi["total"] >= 1 and len(gi["items"]) <= 5
+              and all(x["registered"] is False for x in gi["items"])
+              and gi["fields"], str(gi.get("total")))
+        r = client.get("/api/governance/ips?keyword=548998&reg=no", headers=H)
+        gi2 = r.json()
+        check("governance ips keyword by mac",
+              gi2["total"] >= 1
+              and all("548998" in (x["mac"] or "") for x in gi2["items"]),
+              str(gi2.get("total")))
+        r = client.get("/api/governance/ips?overdue_days=1&reg=no", headers=H)
+        gi3 = r.json()
+        check("governance overdue filter only offline",
+              all(x["online"] is False and (x["offline_days"] or 0) >= 1
+                  for x in gi3["items"]), str(gi3.get("total")))
+        # 在线完善:PATCH 未登记设备主机名 → 变已登记
+        unreg_ip = gi["items"][0]["ip"]
+        unreg_sid = gi["items"][0]["subnet"]["id"]
+        client.patch("/api/subnets/%d/ips/%s" % (unreg_sid, unreg_ip),
+                     headers=H, json={"status": "registered",
+                                      "hostname": "治理测试机"})
+        r = client.get("/api/governance/ips?keyword=" + unreg_ip, headers=H)
+        g4 = r.json()["items"][0]
+        check("governance inline edit registers device",
+              g4["registered"] is True
+              and g4["record"]["hostname"] == "治理测试机",
+              str(g4.get("record")))
+        r = client.get("/api/governance/export?reg=no", headers=H)
+        check("governance export csv",
+              r.status_code == 200 and "首次发现" in r.text and "MAC" in r.text
+              and "未登记" in r.text, str(r.status_code))
+
+        # —— 安全回归:CSV 公式注入 / 报告 HTML 注入 / 登录锁定 ——
+        # 用有 ARP 记录的 .11 做载体(导出与报告只含 ARP 设备)
+        client.patch("/api/subnets/1/ips/192.168.1.11", headers=H,
+                     json={"status": "registered",
+                           "hostname": "=HYPERLINK(\"http://evil\",\"x\")",
+                           "description": "+SUM(1,2)"})
+        r = client.get("/api/subnets/1/export", headers=H)
+        check("csv formula injection sanitized",
+              "'=HYPERLINK" in r.text and "'+SUM" in r.text
+              and "=HYPERLINK(\"http" not in r.text, "prefix-quote missing")
+        r = client.get("/api/governance/export", headers=H)
+        check("governance csv formula sanitized", "'=HYPERLINK" in r.text)
+        client.patch("/api/subnets/1/ips/192.168.1.11", headers=H,
+                     json={"status": "registered",
+                           "hostname": "<script>alert(1)</script>"})
+        r = client.post("/api/reports/generate?days=7", headers=H)
+        rid2 = r.json()["id"]
+        r = client.get("/api/reports/%d/export" % rid2, headers=H)
+        check("report html escapes script",
+              "<script>alert" not in r.text
+              and "&lt;script&gt;alert" in r.text, "script not escaped")
+        client.delete("/api/reports/%d" % rid2, headers=H)
+        # 恢复被污染的测试数据
+        client.patch("/api/subnets/1/ips/192.168.1.11", headers=H,
+                     json={"status": "registered", "hostname": "打印机-301",
+                           "description": ""})
+        # 登录锁定:连错 5 次 → 第 6 次即使密码正确也锁
+        from app.routers import auth as _auth
+        _auth._login_fails.clear()
+        for _ in range(5):
+            client.post("/api/auth/login",
+                        json={"username": "admin", "password": "wrong"})
+        r = client.post("/api/auth/login",
+                        json={"username": "admin", "password": "Admin@456"})
+        check("login lockout after 5 fails", r.status_code == 423,
+              str(r.status_code))
+        _auth._login_fails.clear()  # 解锁,避免影响后续用例
+
+        # —— 巡检报告:生成 / 查看 / 导出 / 配置 ——
+        r = client.post("/api/reports/generate?days=7", headers=H)
+        gen = r.json()
+        check("report generate", r.status_code == 200 and gen["ok"] and gen["id"]
+              and gen["summary"]["devices"] >= 3, str(gen)[:120])
+        rid = gen["id"]
+        r = client.get("/api/reports/%d" % rid, headers=H)
+        rep = r.json()
+        s = rep["content"]["summary"]
+        check("report content structure",
+              r.status_code == 200 and rep["title"].startswith("巡检报告")
+              and all(k in s for k in ("devices", "rate", "new_devices",
+                                       "gone_devices", "conflicts", "mac_changes",
+                                       "port_events", "collect_ok"))
+              and isinstance(rep["content"]["subnets"], list)
+              and rep["content"]["period"]["start"], str(list(s)[:5]))
+        r = client.get("/api/reports", headers=H)
+        check("report list", any(x["id"] == rid for x in r.json()["items"]))
+        r = client.get("/api/reports/%d/export" % rid, headers=H)
+        check("report export html",
+              r.status_code == 200 and "<html" in r.text.lower()
+              and "巡检报告" in r.text and "各网段健康" in r.text)
+        r = client.post("/api/reports/config", headers=H,
+                        json={"enabled": True, "interval_days": 7, "keep": 12})
+        check("report config save", r.status_code == 200
+              and load_config()["report"]["interval_days"] == 7)
+        r = client.post("/api/reports/config", headers=H,
+                        json={"enabled": True, "interval_days": 99, "keep": 12})
+        check("report config validation", r.status_code == 422)
+        r = client.get("/api/reports/config", headers=H)
+        check("report config read", r.json()["enabled"] is True)
+        client.post("/api/reports/config", headers=H,
+                    json={"enabled": False, "interval_days": 7, "keep": 12})
+        r = client.delete("/api/reports/%d" % rid, headers=H)
+        check("report delete", r.status_code == 200)
+        r = client.get("/api/reports/%d" % rid, headers=H)
+        check("report gone after delete", r.status_code == 404)
+
+        # —— SQLite → 外部库全量数据迁移(copy_all_data) ——
+        from sqlalchemy.pool import StaticPool as _SP
+        from sqlalchemy import text as _txt
+        from app.db import copy_all_data as _copy
+        dst = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                            poolclass=_SP, future=True)
+        dbmod.Base.metadata.create_all(dst)
+        counts = _copy(dbmod.get_engine(), dst)
+        check("migration copied all tables",
+              counts.get("users", 0) >= 1 and counts.get("switches", 0) >= 1
+              and counts.get("arp_entries", 0) >= 1
+              and counts.get("ip_records", 0) >= 1, str(counts))
+        with dst.connect() as c2:
+            row = c2.execute(_txt(
+                "SELECT username, must_change_password FROM users "
+                "WHERE username='admin'")).first()
+            n_arp = c2.execute(_txt(
+                "SELECT COUNT(*) FROM arp_entries")).scalar()
+        check("migration data integrity",
+              row is not None and n_arp == counts["arp_entries"], str(row))
+        # 目标非空 → 拒绝(防覆盖)
+        try:
+            _copy(dbmod.get_engine(), dst)
+            check("migration refuses non-empty target", False, "no error")
+        except RuntimeError as e:
+            check("migration refuses non-empty target", "拒绝" in str(e), str(e)[:60])
+        dst.dispose()
+        # 迁移源必须是当前 SQLite 库(MySQL 迁 MySQL 拒绝)
+        r = client.post("/api/setup/storage", headers=H, json={
+            "type": "mysql", "host": "127.0.0.1", "user": "x",
+            "password": "x", "database": "ipam", "migrate_data": True})
+        # 无 MySQL 服务,连接失败;但应回退 SQLite 且业务接口仍可用
+        r = client.get("/api/subnets", headers=H)
+        check("storage fallback keeps sqlite working",
+              r.status_code == 200, str(r.status_code))
+
+        # —— 回归:删除带端口/MAC/LLDP 数据的交换机,子表应级联清空 ——
+        with dbmod._state["session_factory"]() as sdb:
+            _apply_details(sdb, sdb.query(_Switch).filter_by(name="SW-Core").one(), {
+                "ports": [{"ifname": "GE1/0/1", "link": "up", "pvid": "10"}],
+                "macs": [{"mac": "00000c112233", "vlan": "10",
+                          "ifname": "GE1/0/1"}],
+                "lldp": [{"ifname": "GE1/0/24", "neighbor_name": "SW-Up",
+                          "neighbor_port": "GE1/0/1"}],
+            }, datetime.now())
+            sdb.commit()
+        r = client.delete("/api/switches/%d" % swid, headers=H)
+        check("delete switch with ports/macs/lldp", r.status_code == 200,
+              r.text[:120])
+        with dbmod._state["session_factory"]() as sdb:
+            from app.models import ArpEntry, LldpNeighbor, MacRow, SwitchPort
+            left = (sdb.query(SwitchPort).count(), sdb.query(MacRow).count(),
+                    sdb.query(LldpNeighbor).count(),
+                    sdb.query(ArpEntry).count(),
+                    sdb.query(_Switch).count())
+        check("cascade removed all child rows", left == (0, 0, 0, 0, 0),
+              str(left))
+
+        # —— 备份与恢复(隔离:临时 DB 文件/临时备份目录/配置快照,不碰真实文件) ——
+        import io
+        import json
+        import sqlite3
+        import tempfile
+        import zipfile as _zf
+        from pathlib import Path
+        from app import backup as bk
+        import app.db as _dbmod
+
+        cfg_text = None
+        try:
+            cfg_text = _dbmod.APP_DIR.joinpath("config.json").read_text(
+                encoding="utf-8")
+        except Exception:
+            pass
+        tmpdir = tempfile.mkdtemp(prefix="ipam-bk-test-")
+        tmp_db = Path(tmpdir) / "restored.db"
+        orig_db_file, orig_bdir = bk.DB_FILE, bk.BACKUP_DIR
+        orig_reinit = _dbmod.reinit_sqlite_engine
+        bk.DB_FILE, bk.BACKUP_DIR = tmp_db, Path(tmpdir)
+        _dbmod.reinit_sqlite_engine = lambda: None
+        try:
+            with dbmod._state["session_factory"]() as sdb:
+                zbytes = bk.build_backup_zip(sdb)
+            zf = _zf.ZipFile(io.BytesIO(zbytes))
+            check("backup zip structure",
+                  set(zf.namelist()) == bk._ZIP_ENTRIES
+                  and zf.read("ipam.db").startswith(b"SQLite format 3\x00"),
+                  str(sorted(zf.namelist())))
+            mf = json.loads(zf.read("manifest.json").decode("utf-8"))
+            check("backup manifest counts",
+                  mf["app"] == "nebula-ipam" and mf["counts"]["switches"] >= 0,
+                  str(mf))
+            # 坏包拒绝:非 zip / 缺条目 / manifest 不符
+            r = client.post("/api/backup/restore", headers=H,
+                            files={"file": ("x.zip", b"not-a-zip", "application/zip")})
+            check("restore rejects non-zip", r.status_code == 400)
+            bad = io.BytesIO()
+            with _zf.ZipFile(bad, "w") as z2:
+                z2.writestr("ipam.db", b"garbage")
+            r = client.post("/api/backup/restore", headers=H,
+                            files={"file": ("x.zip", bad.getvalue(), "application/zip")})
+            check("restore rejects incomplete zip", r.status_code == 400)
+            # 导出 → 破坏当前库(删掉子网) → 恢复 → 校验快照内容回到导出时点
+            sub_before = client.get("/api/subnets", headers=H).json()["items"]
+            r = client.get("/api/backup/export", headers=H)
+            check("backup export endpoint", r.status_code == 200
+                  and r.content[:2] == b"PK", str(r.status_code))
+            for sn in sub_before:
+                client.delete("/api/subnets/%d" % sn["id"], headers=H)
+            sub_mid = client.get("/api/subnets", headers=H).json()["items"]
+            check("subnets deleted before restore", len(sub_mid) == 0)
+            res = bk.restore_backup_bytes(zbytes)
+            conn2 = sqlite3.connect(str(tmp_db))
+            n = conn2.execute("SELECT COUNT(*) FROM subnets").fetchone()[0]
+            conn2.close()
+            check("restore round-trip content", n == len(sub_before)
+                  and res["ok"], str((n, len(sub_before))))
+            # 二次恢复:目标文件已存在 → 应生成 pre-restore 快照
+            res2 = bk.restore_backup_bytes(zbytes)
+            snaps = list((Path(tmpdir)).glob("pre-restore-*.zip"))
+            check("restore keeps pre-restore snapshot",
+                  res2["ok"] and res2["pre_restore"] and len(snaps) == 1,
+                  str((res2.get("pre_restore"), len(snaps))))
+            # 自动备份配置
+            r = client.post("/api/backup/config", headers=H,
+                            json={"enabled": True, "interval_hours": 12, "keep": 5})
+            check("backup config save", r.status_code == 200
+                  and load_config()["backup"]["interval_hours"] == 12)
+            r = client.post("/api/backup/config", headers=H,
+                            json={"enabled": True, "interval_hours": 12, "keep": 99})
+            check("backup config validation", r.status_code == 422)
+            r = client.get("/api/backup/config", headers=H)
+            check("backup config read", r.json()["enabled"] is True
+                  and r.json()["keep"] == 5)
+            client.post("/api/backup/config", headers=H,
+                        json={"enabled": False, "interval_hours": 24, "keep": 7})
+        finally:
+            bk.DB_FILE, bk.BACKUP_DIR = orig_db_file, orig_bdir
+            _dbmod.reinit_sqlite_engine = orig_reinit
+            if cfg_text is not None:
+                _dbmod.APP_DIR.joinpath("config.json").write_text(
+                    cfg_text, encoding="utf-8")
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    _cfg = load_config()
+    _cfg["storage_chosen"] = orig_chosen
+    save_config(_cfg)
+
+    print()
+    if failures:
+        print("FAILED:", len(failures), failures)
+        sys.exit(1)
+    print("OFFLINE E2E TESTS PASSED")
+
+
+if __name__ == "__main__":
+    run()
+

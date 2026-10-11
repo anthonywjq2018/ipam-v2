@@ -1,0 +1,96 @@
+# -*- coding: utf-8 -*-
+"""Nebula IPAM · FastAPI 主入口。"""
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .db import startup_from_config
+from .errors import ApiError
+from . import backup as backup_mod
+from .routers import auth as auth_router
+from .routers import dashboard as dashboard_router
+from .routers import fields as fields_router
+from .routers import governance as governance_router
+from .routers import reports as reports_router
+from .routers import search as search_router
+from .routers import setup as setup_router
+from .routers import subnets as subnets_router
+from .routers import switches as switches_router
+from .routers import timeline as timeline_router
+from .settings import ensure_keys
+from . import scheduler
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_keys()               # 生成 JWT / 加密密钥
+    startup_from_config()       # 若已完成初始化则自动连接 MySQL
+    scheduler.start()           # 定时采集调度线程（配置停用时空转）
+    scheduler.run_startup_round()  # 启动采集：立即执行一轮（collect_on_start 控制）
+    backup_mod.start()          # 自动备份线程（配置停用时空转）
+    reports_router.start()      # 自动巡检报告线程（配置停用时空转）
+    yield
+    scheduler.stop()
+    backup_mod.stop()
+    reports_router.stop()
+
+
+app = FastAPI(title="Nebula IPAM", version="1.5.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_req: Request, exc: ApiError):
+    return JSONResponse(status_code=exc.status_code,
+                        content={"code": exc.code, "detail": exc.message})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(_req: Request, exc: StarletteHTTPException):
+    detail = exc.detail if isinstance(exc.detail, str) else "请求错误"
+    code = "UNAUTHORIZED" if exc.status_code == 401 else "HTTP_ERROR"
+    return JSONResponse(status_code=exc.status_code,
+                        content={"code": code, "detail": detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_req: Request, exc: RequestValidationError):
+    try:
+        msg = list(exc.errors())[0].get("msg", "参数错误")
+    except Exception:
+        msg = "参数错误"
+    return JSONResponse(status_code=422,
+                        content={"code": "BAD_REQUEST", "detail": msg})
+
+
+@app.exception_handler(Exception)
+async def fallback_error_handler(_req: Request, exc: Exception):
+    # 内部错误详情(可能含 SQL/路径)不回传客户端,只在服务端日志留痕
+    import traceback
+    traceback.print_exception(type(exc), exc, exc.__traceback__)
+    return JSONResponse(status_code=500,
+                        content={"code": "SERVER_ERROR",
+                                 "detail": "服务器内部错误,请查看服务端日志"})
+
+
+app.include_router(setup_router.router)
+app.include_router(backup_mod.router)
+app.include_router(auth_router.router)
+app.include_router(switches_router.router)
+app.include_router(subnets_router.router)
+app.include_router(dashboard_router.router)
+app.include_router(fields_router.router)
+app.include_router(governance_router.router)
+app.include_router(reports_router.router)
+app.include_router(timeline_router.router)
+app.include_router(search_router.router)
+
+app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True),
+          name="frontend")

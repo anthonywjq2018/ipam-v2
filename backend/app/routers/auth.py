@@ -1,0 +1,88 @@
+# -*- coding: utf-8 -*-
+"""认证路由：登录 / 当前用户 / 修改密码。"""
+import time
+from collections import defaultdict
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from ..db import get_db
+from ..deps import get_current_user, require_db
+from ..errors import ApiError
+from ..models import User
+from ..security import (check_password_strength, create_token,
+                        hash_password, verify_password)
+from ..settings import load_config
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+# 登录防爆破:同用户名连续失败 5 次锁定 10 分钟(内存级,重启清零)
+_LOGIN_MAX_FAILS = 5
+_LOGIN_LOCK_SEC = 600
+_login_fails = defaultdict(lambda: {"n": 0, "until": 0.0})
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    old_password: str
+    new_password: str
+
+
+@router.post("/login")
+def login(body: LoginBody, db: Session = Depends(get_db),
+          _=Depends(require_db)):
+    uname = body.username.strip()
+    st = _login_fails[uname]
+    now = time.time()
+    if now < st["until"]:
+        raise ApiError(423, "LOGIN_LOCKED",
+                       "失败次数过多,账号已临时锁定,请 {} 分钟后再试".format(
+                           max(1, round((st["until"] - now) / 60))))
+    user = db.query(User).filter(User.username == uname).first()
+    if user is None or not verify_password(body.password, user.password_hash):
+        st["n"] += 1
+        if st["n"] >= _LOGIN_MAX_FAILS:
+            st["until"] = now + _LOGIN_LOCK_SEC
+            st["n"] = 0
+        raise ApiError(401, "BAD_CREDENTIALS", "用户名或密码错误")
+    st["n"] = 0  # 登录成功清零
+    return {
+        "token": create_token(user),
+        "username": user.username,
+        "display_name": user.display_name,
+        "must_change_password": bool(user.must_change_password),
+        "storage_chosen": bool(load_config().get("storage_chosen")),
+    }
+
+
+@router.get("/me")
+def me(user: User = Depends(get_current_user)):
+    return {
+        "id": user.id,
+        "username": user.username,
+        "display_name": user.display_name,
+        "must_change_password": bool(user.must_change_password),
+        "storage_chosen": bool(load_config().get("storage_chosen")),
+    }
+
+
+@router.post("/change-password")
+def change_password(body: ChangePasswordBody,
+                    user: User = Depends(get_current_user),
+                    db: Session = Depends(get_db)):
+    if not verify_password(body.old_password, user.password_hash):
+        raise ApiError(400, "BAD_OLD_PASSWORD", "旧密码不正确")
+    ok, msg = check_password_strength(body.new_password)
+    if not ok:
+        raise ApiError(400, "WEAK_PASSWORD", msg)
+    if body.old_password == body.new_password:
+        raise ApiError(400, "SAME_PASSWORD", "新密码不能与旧密码相同")
+    user.password_hash = hash_password(body.new_password)
+    user.must_change_password = False
+    db.commit()
+    return {"ok": True, "message": "密码修改成功"}

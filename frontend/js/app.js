@@ -1,0 +1,2218 @@
+﻿/* ============================================================
+ * Nebula IPAM — 前端单页应用（原生 JS，无外部依赖）
+ * ============================================================ */
+"use strict";
+
+/* ---------------- 基础工具 ---------------- */
+const $ = (s, p) => (p || document).querySelector(s);
+const $$ = (s, p) => Array.from((p || document).querySelectorAll(s));
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function h(html) {
+  const t = document.createElement("template");
+  t.innerHTML = html.trim();
+  return t.content.firstElementChild;
+}
+
+function fmtDT(s) {
+  if (!s) return "—";
+  const d = new Date(String(s).replace(" ", "T"));
+  if (isNaN(d.getTime())) return String(s);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function fmtMac(m) {
+  if (!m) return "—";
+  const clean = String(m).replace(/[^0-9a-fA-F]/g, "");
+  if (clean.length !== 12) return m;
+  return (clean.match(/../g) || []).join(":").toUpperCase();
+}
+
+function toast(msg, type = "info") {
+  const root = $("#toast-root");
+  const icon = type === "success" ? "✓" : type === "error" ? "✕" : "ℹ";
+  const t = h(`<div class="toast ${type}"><em>${icon}</em><span>${esc(msg)}</span></div>`);
+  root.appendChild(t);
+  setTimeout(() => {
+    t.style.opacity = "0";
+    t.style.transform = "translateX(16px)";
+    setTimeout(() => t.remove(), 260);
+  }, 3400);
+}
+
+function debounce(fn, ms) {
+  let t;
+  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+
+/* ---------------- 状态与 API ---------------- */
+const store = {
+  get token() { return localStorage.getItem("ipam_token") || ""; },
+  set token(v) { v ? localStorage.setItem("ipam_token", v) : localStorage.removeItem("ipam_token"); },
+  get user() {
+    try { return JSON.parse(localStorage.getItem("ipam_user") || "null"); }
+    catch (e) { return null; }
+  },
+  set user(v) { v ? localStorage.setItem("ipam_user", JSON.stringify(v)) : localStorage.removeItem("ipam_user"); },
+};
+
+async function api(path, { method = "GET", body, silent = false } = {}) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (store.token) headers["Authorization"] = "Bearer " + store.token;
+  let res;
+  try {
+    res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    if (!silent) toast("无法连接服务器，请检查网络", "error");
+    throw e;
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* ignore */ }
+  if (!res.ok) {
+    const code = data && data.code;
+    const detail = data && (typeof data.detail === "string" ? data.detail : (data.detail && data.detail.message));
+    const msg = detail || "请求失败（" + res.status + "）";
+    if (res.status === 401) {
+      store.token = "";
+      store.user = null;
+      if (location.hash !== "#/login") location.hash = "#/login";
+    } else if (code === "PWD_CHANGE_REQUIRED") {
+      if (location.hash !== "#/change-password") location.hash = "#/change-password";
+    } else if (code === "STORAGE_SETUP_REQUIRED") {
+      if (location.hash !== "#/storage") location.hash = "#/storage";
+    } else if (!silent) {
+      toast(msg, "error");
+    }
+    throw Object.assign(new Error(msg), { code, status: res.status });
+  }
+  return data;
+}
+
+/* ---------------- 弹窗 ---------------- */
+function closeModal() {
+  const m = $("#modal-root .modal-mask");
+  if (m) m.remove();
+}
+
+function openModal({ title, body, footer, wide }) {
+  closeModal();
+  const mask = h(`<div class="modal-mask"><div class="modal ${wide ? "modal-wide" : ""}">
+    <div class="modal-head"><h3>${esc(title)}</h3><button class="modal-x" title="关闭">✕</button></div>
+    <div class="modal-body"></div><div class="modal-foot"></div></div></div>`);
+  const bodyEl = mask.querySelector(".modal-body");
+  if (typeof body === "string") bodyEl.innerHTML = body;
+  else if (body) bodyEl.appendChild(body);
+  const footEl = mask.querySelector(".modal-foot");
+  if (Array.isArray(footer) && footer.length) footer.forEach(b => footEl.appendChild(b));
+  else footEl.remove();
+  mask.addEventListener("mousedown", e => { if (e.target === mask) closeModal(); });
+  mask.querySelector(".modal-x").onclick = closeModal;
+  $("#modal-root").appendChild(mask);
+  return { close: closeModal, root: mask, body: bodyEl };
+}
+
+function confirmDialog(message, { title = "确认操作", okText = "确定", danger = true } = {}) {
+  return new Promise(resolve => {
+    const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+    const ok = h(`<button class="btn ${danger ? "btn-danger" : "btn-primary"}">${esc(okText)}</button>`);
+    const m = openModal({
+      title,
+      body: `<p class="confirm-text">${esc(message)}</p>`,
+      footer: [cancel, ok],
+    });
+    cancel.onclick = () => { m.close(); resolve(false); };
+    ok.onclick = () => { m.close(); resolve(true); };
+  });
+}
+
+function promptDialog(message, value = "") {
+  return new Promise(resolve => {
+    const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+    const ok = h(`<button class="btn btn-primary">确定</button>`);
+    const m = openModal({
+      title: "输入",
+      body: `<p class="confirm-text">${esc(message)}</p>
+        <div class="field" style="margin-top:10px"><input class="input" id="prompt-input" value="${esc(value)}"></div>`,
+      footer: [cancel, ok],
+    });
+    const input = $("#prompt-input", m.root);
+    input.focus();
+    input.addEventListener("keydown", e => { if (e.key === "Enter") { m.close(); resolve(input.value); } });
+    cancel.onclick = () => { m.close(); resolve(null); };
+    ok.onclick = () => { m.close(); resolve(input.value); };
+  });
+}
+
+/* ---------------- SVG 图标 ---------------- */
+const ICONS = {
+  dash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>`,
+  grid: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/></svg>`,
+  switch: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="7" rx="2"/><rect x="2" y="13" width="20" height="7" rx="2"/><line x1="6" y1="7.5" x2="6" y2="7.5"/><line x1="6" y1="16.5" x2="6" y2="16.5"/><line x1="10" y1="7.5" x2="10" y2="7.5"/><line x1="10" y1="16.5" x2="10" y2="16.5"/></svg>`,
+  gear: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  node: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>`,
+  wifi: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12" y2="20"/></svg>`,
+  pulse: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
+  doc: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
+};
+
+/* ---------------- Tooltip ---------------- */
+const tipEl = () => $("#tooltip");
+function showTooltip(x, y, html) {
+  const t = tipEl();
+  t.innerHTML = html;
+  t.style.display = "block";
+  const r = t.getBoundingClientRect();
+  let left = x + 16, top = y + 18;
+  if (left + r.width > innerWidth - 10) left = x - r.width - 14;
+  if (top + r.height > innerHeight - 10) top = y - r.height - 14;
+  t.style.left = Math.max(8, left) + "px";
+  t.style.top = Math.max(8, top) + "px";
+}
+function hideTooltip() { tipEl().style.display = "none"; }
+
+const STATUS_TEXT = { free: "空闲", in_use: "在线占用", offline: "离线", registered: "已登记", reserved: "已保留", special: "网络/广播地址" };
+const STATUS_CLASS = { free: "neu", in_use: "ok", offline: "err", registered: "info", reserved: "warn", special: "neu" };
+const STATUS_TT_COLOR = { free: "#93a5c4", in_use: "#34d399", offline: "#ef4444", registered: "#60a5fa", reserved: "#fbbf24", special: "#64748b" };
+
+/* ============================================================
+ * 路由
+ * ============================================================ */
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", route);
+document.addEventListener("keydown", e => { if (e.key === "Escape") { closeModal(); hideTooltip(); } });
+
+async function route() {
+  closeModal();
+  hideTooltip();
+  const hash = location.hash || "#/";
+
+  if (hash === "#/storage") return viewStorage();
+  if (hash === "#/login") return viewLogin();
+  if (hash === "#/change-password") return viewChangePassword();
+  if (hash.startsWith("#/app/")) {
+    if (!store.token) { location.hash = "#/login"; return; }
+    return routeApp(hash);
+  }
+  /* 根路径：默认已使用本地 SQLite，直接按登录态分流 */
+  location.replace(store.token ? "#/app/dashboard" : "#/login");
+}
+
+async function routeApp(hash) {
+  /* 会话校验 + 强制改密 + 存储方案选择检查 */
+  try {
+    const me = await api("/api/auth/me", { silent: true });
+    if (me.must_change_password) { location.hash = "#/change-password"; return; }
+    if (!me.storage_chosen) { location.hash = "#/storage"; return; }
+    store.user = Object.assign({}, store.user, me);
+  } catch (e) { return; }
+
+  let match;
+  if (hash === "#/app/dashboard") return viewDashboard();
+  if (hash === "#/app/subnets") return viewSubnets();
+  if (hash === "#/app/switches") return viewSwitches();
+  if (hash === "#/app/governance") return viewGovernance();
+  if (hash === "#/app/reports") return viewReports();
+  if (hash === "#/app/settings") return viewSettings();
+  if ((match = hash.match(/^#\/app\/subnet\/(\d+)(?:\?(.*))?$/)))
+    return viewSubnetGrid(parseInt(match[1], 10), new URLSearchParams(match[2] || ""));
+  location.hash = "#/app/dashboard";
+}
+
+function renderAuthCard(inner, width) {
+  $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card" ${width ? `style="width:${width}px"` : ""}>${inner}</div></div>`;
+}
+
+/* __VIEWSTORAGE__ */
+function viewStorage() {
+  if (!store.token) { location.hash = "#/login"; return; }
+  renderAuthCard(`
+      <div class="auth-logo sc-logo">🗄</div>
+      <h1>选择存储方案</h1>
+      <p class="auth-sub">Nebula IPAM · 数据保存到哪里？</p>
+      <div class="storage-cards">
+        <div class="storage-card sel" id="sc-sqlite">
+          <div class="sc-radio"></div>
+          <div class="sc-icon si-sqlite">▣</div>
+          <div class="sc-body">
+            <b>本地 SQLite <span class="sc-tag">默认 · 推荐</span></b>
+            <p>零配置，数据保存在服务器本地文件，开箱即用，适合个人与小规模团队。</p>
+          </div>
+        </div>
+        <div class="storage-card" id="sc-mysql">
+          <div class="sc-radio"></div>
+          <div class="sc-icon si-mysql">SQL</div>
+          <div class="sc-body">
+            <b>MySQL 数据库 <span class="sc-tag alt">备选 · 集中部署</span></b>
+            <p>适合多人协作与集中备份，需要 MySQL 5.7+，账号需有建库权限。</p>
+          </div>
+        </div>
+      </div>
+      <div id="mysql-form" class="mysql-form" style="display:none">
+        <div class="field"><label>数据库主机</label><input class="input" id="db-host" value="127.0.0.1" placeholder="MySQL 服务器地址"></div>
+        <div class="field-row">
+          <div class="field"><label>端口</label><input class="input num" id="db-port" value="3306"></div>
+          <div class="field"><label>用户名</label><input class="input" id="db-user" value="root"></div>
+        </div>
+        <div class="field"><label>密码</label><input class="input" id="db-pass" type="password" placeholder="数据库密码"></div>
+        <div class="field"><label>库名</label><input class="input" id="db-name" value="ipam" placeholder="不存在时将自动创建"></div>
+        <label style="display:flex;gap:8px;align-items:flex-start;margin-top:12px;font-size:12.5px;color:var(--muted);cursor:pointer">
+          <input type="checkbox" id="db-migrate" checked style="margin-top:2px">
+          <span>同时迁移当前 SQLite 的全部业务数据（交换机 / 子网 / ARP / 登记 / 端口备注 / 巡检报告 / 账号，逐表校验，失败自动留在 SQLite，推荐勾选）</span>
+        </label>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:20px">
+        <button class="btn btn-ghost" id="db-test" style="flex:1;display:none">测试连接</button>
+        <button class="btn btn-primary" id="db-save" style="flex:1.6">使用该方案并进入系统</button>
+      </div>
+      <div class="auth-foot">当前账号与密码会自动同步到所选存储 · 之后可在「系统设置」中随时切换</div>
+    `, 600);
+
+  let choice = "sqlite";
+  const cards = { sqlite: $("#sc-sqlite"), mysql: $("#sc-mysql") };
+  const pick = (t) => {
+    choice = t;
+    Object.keys(cards).forEach(k => cards[k].classList.toggle("sel", k === t));
+    $("#mysql-form").style.display = t === "mysql" ? "" : "none";
+    $("#db-test").style.display = t === "mysql" ? "" : "none";
+  };
+  cards.sqlite.onclick = () => pick("sqlite");
+  cards.mysql.onclick = () => pick("mysql");
+
+  const collect = () => ({
+    type: "mysql",
+    host: $("#db-host").value.trim(),
+    port: parseInt($("#db-port").value, 10) || 3306,
+    user: $("#db-user").value.trim(),
+    password: $("#db-pass").value,
+    database: $("#db-name").value.trim() || "ipam",
+    migrate_data: $("#db-migrate") ? $("#db-migrate").checked : true,
+  });
+
+  $("#db-test").onclick = async () => {
+    const btn = $("#db-test");
+    const c = collect();
+    if (!c.host || !c.user) { toast("请填写数据库主机与用户名", "error"); return; }
+    btn.disabled = true; btn.textContent = "测试中…";
+    try {
+      const r = await api("/api/setup/test", { method: "POST", body: c });
+      toast(r.database_exists ? "连接成功，数据库已存在，将复用该库" : "连接成功，数据库不存在，将自动创建", "success");
+    } catch (e) { /* toast 已弹出 */ }
+    btn.disabled = false; btn.textContent = "测试连接";
+  };
+
+  $("#db-save").onclick = async () => {
+    const btn = $("#db-save");
+    let body = { type: "sqlite" };
+    if (choice === "mysql") {
+      body = collect();
+      if (!body.host || !body.user) { toast("请填写数据库主机与用户名", "error"); return; }
+    }
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      const r = await api("/api/setup/storage", { method: "POST", body });
+      store.user = Object.assign({}, store.user, { storage_chosen: true });
+      toast(choice === "mysql"
+        ? (body.migrate_data ? "已切换到 MySQL,全部数据迁移完成" : "已切换到 MySQL 存储，账号同步完成")
+        : "已使用本地 SQLite 存储", "success");
+      setTimeout(() => { location.hash = "#/app/dashboard"; }, 600);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = "使用该方案并进入系统";
+    }
+  };
+}
+
+
+/* ============================================================
+ * 视图：登录
+ * ============================================================ */
+function viewLogin() {
+  renderAuthCard(`
+    <div class="auth-logo">◈</div>
+    <h1>Nebula IPAM</h1>
+    <p class="auth-sub">IP 地址管理中心</p>
+    <div class="field"><label>用户名</label><input class="input" id="lg-user" placeholder="请输入用户名" autocomplete="username"></div>
+    <div class="field"><label>密码</label><input class="input" id="lg-pass" type="password" placeholder="请输入密码" autocomplete="current-password"></div>
+    <button class="btn btn-primary" id="lg-btn" style="width:100%;margin-top:8px;padding:12px">登 录</button>
+    <div class="auth-tip">初始账号：admin ／ Admin@123（首次登录强制修改密码）</div>
+    <div class="auth-foot">Nebula IPAM v1.5 · 端口接线表 · 全局搜索 · CSV 导入</div>
+  `);
+
+  const doLogin = async () => {
+    const btn = $("#lg-btn");
+    const username = $("#lg-user").value.trim();
+    const password = $("#lg-pass").value;
+    if (!username || !password) { toast("请输入用户名和密码", "error"); return; }
+    btn.disabled = true; btn.textContent = "登录中…";
+    try {
+      const r = await api("/api/auth/login", { method: "POST", body: { username, password } });
+      store.token = r.token;
+      store.user = { username: r.username, must_change_password: r.must_change_password, storage_chosen: r.storage_chosen };
+      if (r.must_change_password) {
+        location.hash = "#/change-password";
+      } else if (!r.storage_chosen) {
+        location.hash = "#/storage";
+      } else {
+        location.hash = "#/app/dashboard";
+      }
+    } catch (e) {
+      btn.disabled = false; btn.textContent = "登 录";
+    }
+  };
+  $("#lg-btn").onclick = doLogin;
+  $("#lg-pass").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
+  $("#lg-user").focus();
+}
+
+/* ============================================================
+ * 视图：修改密码（含首次登录强制）
+ * ============================================================ */
+function viewChangePassword() {
+  if (!store.token) { location.hash = "#/login"; return; }
+  const forced = !!(store.user && store.user.must_change_password);
+  renderAuthCard(`
+    <div class="auth-logo">🔒</div>
+    <h1>${forced ? "首次登录" : "修改密码"}</h1>
+    <p class="auth-sub">${forced ? "为确保安全，请先修改初始密码后再使用系统" : "定期更换密码更安全"}</p>
+    <div class="field"><label>当前密码</label><input class="input" id="pw-old" type="password" placeholder="当前密码"></div>
+    <div class="field"><label>新密码</label><input class="input" id="pw-new" type="password" placeholder="至少 8 位，需包含字母和数字"></div>
+    <div class="field"><label>确认新密码</label><input class="input" id="pw-new2" type="password" placeholder="再次输入新密码"></div>
+    <button class="btn btn-primary" id="pw-btn" style="width:100%;margin-top:8px;padding:12px">${forced ? "修改密码并进入系统" : "修改密码"}</button>
+    ${forced ? "" : `<div class="auth-foot"><a href="javascript:location.hash='#/app/dashboard'">返回</a></div>`}
+  `);
+
+  $("#pw-btn").onclick = async () => {
+    const old_password = $("#pw-old").value;
+    const new_password = $("#pw-new").value;
+    const confirm2 = $("#pw-new2").value;
+    if (!old_password || !new_password) { toast("请填写完整", "error"); return; }
+    if (new_password !== confirm2) { toast("两次输入的新密码不一致", "error"); return; }
+    if (old_password === new_password) { toast("新密码不能与当前密码相同", "error"); return; }
+    const btn = $("#pw-btn");
+    btn.disabled = true; btn.textContent = "提交中…";
+    try {
+      await api("/api/auth/change-password", { method: "POST", body: { old_password, new_password } });
+      store.user = Object.assign({}, store.user, { must_change_password: false });
+      toast("密码修改成功", "success");
+      const go = store.user.storage_chosen ? "#/app/dashboard" : "#/storage";
+      setTimeout(() => { location.hash = go; }, 500);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = forced ? "修改密码并进入系统" : "修改密码";
+    }
+  };
+}
+
+/* ============================================================
+ * 主布局
+ * ============================================================ */
+function buildShell(active) {
+  const navItems = [
+    { id: "dashboard", href: "#/app/dashboard", label: "仪表盘", icon: ICONS.dash },
+    { id: "switches", href: "#/app/switches", label: "交换机管理", icon: ICONS.switch },
+    { id: "subnets", href: "#/app/subnets", label: "子网管理", icon: ICONS.grid },
+    { id: "governance", href: "#/app/governance", label: "数据治理", icon: ICONS.doc },
+    { id: "reports", href: "#/app/reports", label: "巡检报告", icon: ICONS.pulse },
+    { id: "settings", href: "#/app/settings", label: "系统设置", icon: ICONS.gear },
+  ];
+  const u = store.user || {};
+  $("#app").innerHTML = `
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">◈</div>
+        <div><div class="brand-name">Nebula IPAM</div><div class="brand-sub">IP 地址管理中心</div></div>
+      </div>
+      <div class="side-search">
+        <input class="input" id="g-search" placeholder="搜索 IP / MAC / 使用人…" autocomplete="off">
+        <div id="g-search-drop" class="g-drop hidden"></div>
+      </div>
+      <nav class="nav">
+        ${navItems.map(n => `<a class="nav-item ${n.id === active ? "active" : ""}" href="${n.href}">${n.icon}<span>${n.label}</span></a>`).join("")}
+      </nav>
+      <div class="side-foot">
+        <div class="avatar">${esc((u.username || "?").charAt(0).toUpperCase())}</div>
+        <div class="side-user"><b>${esc(u.username || "")}</b><span>管理员</span></div>
+        <button class="icon-btn" id="btn-logout" title="退出登录">⏻</button>
+      </div>
+    </aside>
+    <main class="main" id="page"></main>
+  </div>`;
+  $("#btn-logout").onclick = async () => {
+    if (await confirmDialog("确定要退出登录吗？", { title: "退出登录", okText: "退出", danger: false })) {
+      store.token = "";
+      store.user = null;
+      location.hash = "#/login";
+    }
+  };
+  setupGlobalSearch();
+  return $("#page");
+}
+
+/* ---- 全局搜索:侧边栏搜索框 → 结果浮层 → 跳转网格并高亮 ---- */
+function setupGlobalSearch() {
+  const input = $("#g-search"), drop = $("#g-search-drop");
+  if (!input) return;
+  const doSearch = debounce(async () => {
+    const q = input.value.trim();
+    if (q.length < 2) { drop.classList.add("hidden"); return; }
+    try {
+      const r = await api("/api/search?q=" + encodeURIComponent(q));
+      const items = r.items || [];
+      if (!items.length) {
+        drop.innerHTML = `<div class="g-drop-empty">无匹配结果</div>`;
+      } else {
+        drop.innerHTML = `<div class="g-drop-head">匹配 ${r.total} 条 · 点击跳转网格</div>` +
+          items.map(i => `<div class="g-item" data-ip="${esc(i.ip)}" data-sid="${i.subnet.id}">
+            <span class="mono g-ip">${esc(i.ip)}</span>
+            <span class="badge ${i.online === false ? "err" : "ok"}">${i.online === false ? "离线" : "在线"}</span>
+            ${i.vendor ? `<span class="g-vendor">${esc(i.vendor)}</span>` : ""}
+            ${i.hostname ? `<span class="g-name">${esc(i.hostname)}</span>` : ""}
+            ${i.matched_field ? `<span class="g-name">${esc(i.matched_field)}</span>` : ""}
+            <span class="g-subnet">${esc(i.subnet.name)} · ${esc(i.subnet.cidr)}</span>
+          </div>`).join("");
+      }
+      drop.classList.remove("hidden");
+      $$(".g-item", drop).forEach(el => {
+        el.onclick = () => {
+          _pendingHighlight = el.dataset.ip;
+          location.hash = "#/app/subnet/" + el.dataset.sid;
+          drop.classList.add("hidden");
+          input.value = "";
+        };
+      });
+    } catch (e) { /* 忽略 */ }
+  }, 250);
+  input.addEventListener("input", doSearch);
+  input.addEventListener("focus", () => { if (input.value.trim().length >= 2) doSearch(); });
+  document.addEventListener("click", e => {
+    if (!e.target.closest(".side-search")) drop.classList.add("hidden");
+  });
+}
+
+function pageHead(title, sub, actionsHtml) {
+  return `<div class="page-head">
+    <div><h2>${title}</h2><div class="sub">${sub || ""}</div></div>
+    <div class="page-actions">${actionsHtml || ""}</div>
+  </div>`;
+}
+
+/* ============================================================
+ * 视图：仪表盘
+ * ============================================================ */
+async function viewDashboard() {
+  const page = buildShell("dashboard");
+  let s, al, mc;
+  try {
+    [s, al, mc] = await Promise.all([
+      api("/api/stats"), api("/api/stats/alerts"), api("/api/stats/mac-changes")]);
+  }
+  catch (e) { return; }
+  const t = s.totals || {};
+  const occ = t.usable ? Math.round((t.used / t.usable) * 1000) / 10 : 0;
+
+  const cards = [
+    { label: "子网", value: s.subnet_count, icon: ICONS.grid, cls: "c-cyan", sub: "已添加的网段" },
+    { label: "交换机", value: s.switch_count, icon: ICONS.switch, cls: "c-violet", sub: "ARP 采集设备" },
+    { label: "ARP 表项", value: s.arp_entry_count, icon: ICONS.wifi, cls: "c-blue", sub: "最近采集到的地址" },
+    { label: "IP 利用率", value: occ + "%", icon: ICONS.pulse, cls: "c-green", sub: `已用 ${t.used || 0} / 可用 ${t.usable || 0}` },
+  ];
+
+  /* —— 运行告警：IP 冲突 + 已登记设备离线 + 端口状态变化 —— */
+  const nConflict = (al.counts && al.counts.conflicts) || 0;
+  const nOffline = (al.counts && al.counts.offline) || 0;
+  const nPortEv = (al.counts && al.counts.port_events) || 0;
+  let alertHtml;
+  if (!nConflict && !nOffline && !nPortEv) {
+    alertHtml = `<div class="card alert-card ok">
+      <div class="alert-title"><span class="alert-dot ok">✓</span>运行告警</div>
+      <div class="alert-body-ok">一切正常 · 无 IP 冲突，已登记设备均在线，端口无状态变化</div>
+    </div>`;
+  } else {
+    const jump = subnet => subnet
+      ? `onclick="location.hash='#/app/subnet/${subnet.id}'" style="cursor:pointer" title="查看网格"`
+      : "";
+    const conflictRows = (al.conflicts || []).map(x => `
+      <div class="alert-item bad" ${jump(x.subnet)}>
+        <span class="alert-flag">⚠ 冲突</span>
+        <span class="mono">${esc(x.ip)}</span>
+        <span class="alert-detail">${x.macs.map(m =>
+          `${esc(m.vendor || "未知厂商")} <span class="mono">${fmtMac(m.mac)}</span>（${esc((m.switches || []).join("、"))}）`).join("；")}</span>
+      </div>`).join("");
+    const offlineRows = (al.offline || []).map(x => `
+      <div class="alert-item warn" ${jump(x.subnet)}>
+        <span class="alert-flag">↓ 离线</span>
+        <span class="mono">${esc(x.ip)}</span>
+        <span class="alert-detail">${esc(x.hostname || x.description || "已登记设备")}
+          · 最近在线 ${fmtDT(x.last_seen_at)}（已离线 ${x.offline_hours >= 24
+            ? Math.round(x.offline_hours / 24) + " 天"
+            : Math.round(x.offline_hours) + " 小时"}）</span>
+      </div>`).join("");
+    const portRows = (al.port_events || []).map(x => `
+      <div class="alert-item warn">
+        <span class="alert-flag">⇅ 端口</span>
+        <span class="mono">${esc(x.ifname)}</span>
+        <span class="alert-detail">${x.new_link === "down" ? "断开(down)" : "恢复(up)"}
+          ${esc(x.remark ? "· " + x.remark : "")} · ${esc(x.switch_name || "")}
+          · ${fmtDT(x.occurred_at)}</span>
+      </div>`).join("");
+    alertHtml = `<div class="card alert-card bad">
+      <div class="alert-title"><span class="alert-dot bad">⚠</span>运行告警
+        <span class="alert-cnt">冲突 ${nConflict} · 离线 ${nOffline} · 端口 ${nPortEv}</span></div>
+      ${nConflict ? `<div class="alert-sep">IP 冲突（同一地址被多台设备占用）</div>${conflictRows}` : ""}
+      ${nOffline ? `<div class="alert-sep">已登记设备离线（曾在线，最近采集未见）</div>${offlineRows}` : ""}
+      ${nPortEv ? `<div class="alert-sep">端口状态变化（最近 24 小时${nPortEv > 10 ? "，显示最新 10 条" : ""}）</div>${portRows}` : ""}
+    </div>`;
+  }
+
+  /* —— 改 IP 提醒：同一 MAC 在两次采集间换了 IP（需手动确认） —— */
+  const mcJump = item => item.subnet
+    ? `onclick="location.hash='#/app/subnet/${item.subnet.id}'" title="查看网格" style="cursor:pointer"`
+    : "";
+  const renderMc = data => {
+    const items = (data && data.items) || [];
+    const rows = items.map(x => `
+      <div class="ntf-item mc-row" data-id="${x.id}">
+        <span class="ntf-flag mc">⇄ 改IP</span>
+        <span class="ntf-text"><b class="mono">${esc(x.old_ip)}</b> → <b class="mono">${esc(x.new_ip)}</b>
+          ${esc(x.remark ? "· " + x.remark : "")}
+          <span class="ntf-meta">— ${fmtMac(x.mac)} · ${esc(x.vendor || "未知厂商")} · ${esc(x.switch_name || "")}</span></span>
+        <span class="ntf-time">${fmtDT(x.occurred_at)}</span>
+        <button class="btn btn-ghost btn-sm mc-ok" data-id="${x.id}">确认</button>
+      </div>`).join("");
+    const n = (data && data.counts && data.counts.pending) || 0;
+    return `<div class="card ntf-card" id="mc-card">
+      <div class="alert-title"><span class="alert-dot ${n ? "bad" : "ok"}">${n ? "⇄" : "✓"}</span>改 IP 提醒
+        <span class="alert-cnt" style="color:var(--muted);background:var(--panel-2);border-color:var(--border)">待确认 ${n} 条</span></div>
+      ${rows || `<div class="empty" style="padding:18px"><p>未发现终端私改 IP 地址</p><small>同一网卡在两次采集之间更换 IP 地址时会在此提醒，需人工确认</small></div>`}
+    </div>`;
+  };
+  const mcHtml = renderMc(mc);
+
+  const occRows = (s.subnets || []).map(x => {
+    const pct = x.usable ? Math.round((x.used / x.usable) * 100) : 0;
+    const cls = pct >= 85 ? "crit" : pct >= 60 ? "warn" : "";
+    return `<div class="occ-row">
+      <div class="occ-top"><b>${esc(x.name)}</b><span class="mono">${esc(x.cidr)} · ${x.used}/${x.usable}</span></div>
+      <div class="progress"><i class="${cls}" style="width:${pct}%"></i></div>
+    </div>`;
+  }).join("") || `<div class="empty" style="padding:20px"><p>暂无子网，请先添加</p></div>`;
+
+  const logs = (s.recent_collects || []).map(l => `
+    <tr>
+      <td class="mono">${esc(fmtDT(l.created_at))}</td>
+      <td>${esc(l.switch_name || "—")}</td>
+      <td><span class="badge ${l.ok ? "ok" : "err"}">${l.ok ? "成功" : "失败"}</span></td>
+      <td class="num">${l.ok ? l.entry_count : "—"}</td>
+      <td class="num">${l.duration_ms} ms</td>
+      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.message || "")}">${esc(l.message || "—")}</td>
+    </tr>`).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--dim);padding:26px">暂无采集记录</td></tr>`;
+
+  page.innerHTML = `
+    ${pageHead("仪表盘", "网络 IP 资源总览")}
+    <div class="stat-grid">
+      ${cards.map(c => `<div class="stat-card">
+        <div class="stat-icon ${c.cls}">${c.icon}</div>
+        <div><div class="stat-value num">${c.value}</div><div class="stat-label">${c.label}</div><div class="stat-sub">${c.sub}</div></div>
+      </div>`).join("")}
+    </div>
+    ${mcHtml}
+    <div class="dash-grid" id="alert-ntf-grid">
+      ${alertHtml}
+      <div class="card ntf-card">
+        <div class="alert-title"><span class="alert-dot">⇅</span>设备上下线通知
+          <span class="alert-cnt" style="color:var(--muted);background:var(--panel-2);border-color:var(--border)">最近 7 天</span></div>
+        <div id="ntf-list">加载中…</div>
+        <div class="pager" id="ntf-pager"></div>
+      </div>
+    </div>
+    <div class="dash-grid">
+      <div class="card"><h3>子网占用排行</h3>${occRows}</div>
+      <div class="card"><h3>最近采集记录</h3>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>时间</th><th>交换机</th><th>结果</th><th>ARP 条目</th><th>耗时</th><th>信息</th></tr></thead>
+          <tbody>${logs}</tbody>
+        </table></div>
+      </div>
+    </div>`;
+
+  /* —— 上下线通知：最近 7 天,每页 10 条分页 —— */
+  const loadNtf = async p => {
+    const listEl = $("#ntf-list"), pagerEl = $("#ntf-pager");
+    if (!listEl) return;
+    try {
+      const nt = await api(`/api/stats/notifications?page=${p}&size=10`);
+      const jump = item => item.subnet
+        ? `onclick="location.hash='#/app/subnet/${item.subnet.id}'" style="cursor:pointer" title="查看网格"` : "";
+      listEl.innerHTML = (nt.items || []).map(x => `
+        <div class="ntf-item" ${jump(x)}>
+          <span class="ntf-flag ${x.event === "online" ? "on" : "off"}">${x.event === "online" ? "↑ 上线" : "↓ 离线"}</span>
+          <span class="ntf-text"><b class="mono">${esc(x.ip)}</b>
+            ${esc(x.remark ? "· " + x.remark : "")}
+            <span class="ntf-meta">— ${esc(x.switch_name || "未知交换机")}</span></span>
+          <span class="ntf-time">${x.event === "online" ? "最近上线" : "最近离线"} ${fmtDT(x.occurred_at)}</span>
+        </div>`).join("") ||
+        `<div class="empty" style="padding:18px"><p>最近 7 天无上下线事件</p></div>`;
+      pagerEl.innerHTML = `<span>共 ${nt.total} 条 · 第 ${nt.page}/${nt.pages || 1} 页</span>
+        <div class="pg-btns">
+          <button class="btn btn-ghost btn-sm" id="ntf-prev" ${nt.page <= 1 ? "disabled" : ""}>上一页</button>
+          <button class="btn btn-ghost btn-sm" id="ntf-next" ${nt.page >= (nt.pages || 1) ? "disabled" : ""}>下一页</button>
+        </div>`;
+      const prev = $("#ntf-prev"), next = $("#ntf-next");
+      if (prev) prev.onclick = () => loadNtf(nt.page - 1);
+      if (next) next.onclick = () => loadNtf(nt.page + 1);
+    } catch (e) { listEl.innerHTML = `<div class="empty" style="padding:18px"><p>通知加载失败</p></div>`; }
+  };
+  loadNtf(1);
+
+  /* —— 改 IP 提醒:手动确认 —— */
+  $$("#mc-card .mc-ok").forEach(btn => {
+    btn.onclick = async ev => {
+      ev.stopPropagation();
+      const id = btn.dataset.id;
+      btn.disabled = true;
+      try {
+        await api(`/api/stats/mac-changes/${id}/confirm`, { method: "POST" });
+        toast("已确认,该记录不再提示", "success");
+        const row = btn.closest(".mc-row");
+        if (row) row.remove();
+        const left = $$("#mc-card .mc-row").length;
+        const cnt = $("#mc-card .alert-cnt");
+        if (cnt) cnt.textContent = `待确认 ${left} 条`;
+        if (!left) {
+          const card = $("#mc-card");
+          if (card) card.outerHTML = renderMc({ items: [], counts: { pending: 0 } });
+        }
+      } catch (e) { btn.disabled = false; }
+    };
+  });
+}
+
+/* ============================================================
+ * 视图：子网管理
+ * ============================================================ */
+async function viewSubnets() {
+  const page = buildShell("subnets");
+  page.innerHTML = pageHead("子网管理", "按交换机浏览 VLAN 与网段；每个 /24 网段以 16×16 网格展示",
+    `<button class="btn btn-primary" id="btn-add-subnet">＋ 添加子网</button>`)
+    + `<div class="card" id="sw-tree"></div><div class="card" id="sn-list"></div>`;
+  $("#btn-add-subnet").onclick = () => openSubnetModal(null, loadAll);
+  await loadAll();
+
+  async function loadAll() {
+    await Promise.all([loadTree(), loadList()]);
+  }
+
+  async function loadTree() {
+    let tree;
+    try { tree = await api("/api/subnets/tree"); }
+    catch (e) { return; }
+    const groups = (tree.switches || []).map(sw => {
+      const vlanRows = sw.vlans.map(v => {
+        const links = (v.subnets && v.subnets.length)
+          ? v.subnets.map(s => `<a class="link-btn" href="#/app/subnet/${s.id}"
+              title="查看网格">${esc(s.name)} · <span class="mono">${esc(s.cidr)}</span>（${s.matched}）网格视图</a>`).join("")
+          : `<span style="color:var(--dim)">未纳入子网管理</span>`;
+        return `<tr>
+          <td>${v.vlan ? `<span class="badge info">VLAN ${esc(v.vlan)}</span>` : `<span class="badge neu">未识别</span>`}</td>
+          <td class="num">${v.count}</td>
+          <td style="display:flex;gap:14px;flex-wrap:wrap;align-items:center">
+            ${links}
+            ${v.unmanaged ? `<span style="font-size:12px;color:var(--dim)">另有 ${v.unmanaged} 个地址不在已登记网段内</span>` : ""}
+          </td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="3" style="text-align:center;color:var(--dim);padding:18px">尚无 ARP 数据，请先在「交换机管理」执行采集</td></tr>`;
+      return `<div class="sw-group">
+        <div class="sw-group-head">
+          <b>${esc(sw.name)}</b>
+          <span class="badge neu">${esc(sw.vendor_label)}</span>
+          <span class="mono">${esc(sw.ip)}</span>
+          <span style="color:var(--dim)">ARP ${sw.arp_total} 条</span>
+          <span class="badge ${sw.enabled ? "ok" : "err"}">${sw.enabled ? "启用" : "停用"}</span>
+          ${sw.last_collect_at ? `<span class="badge ${sw.last_ok ? "ok" : "err"}">最近采集 ${fmtDT(sw.last_collect_at)}</span>` : ""}
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th style="width:110px">VLAN</th><th style="width:90px">地址数</th><th>关联网段</th></tr></thead>
+          <tbody>${vlanRows}</tbody></table></div>
+      </div>`;
+    }).join("");
+
+    const orphans = (tree.orphan_subnets || []).map(sn => `
+      <tr>
+        <td><b>${esc(sn.name)}</b></td>
+        <td class="mono">${esc(sn.cidr)}</td>
+        <td class="mono">${esc(sn.gateway || "—")}</td>
+        <td><a class="link-btn" href="#/app/subnet/${sn.id}">网格视图</a></td>
+      </tr>`).join("");
+
+    const orphanHtml = orphans ? `<div class="sw-group">
+      <div class="sw-group-head"><b>未关联交换机的子网</b>
+        <span style="color:var(--dim)">ARP 数据中未出现这些网段的地址</span></div>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>名称</th><th>网段</th><th>网关</th><th style="width:100px">操作</th></tr></thead>
+        <tbody>${orphans}</tbody></table></div>
+    </div>` : "";
+
+    $("#sw-tree").innerHTML = groups || orphanHtml
+      ? groups + orphanHtml
+      : `<div class="empty"><div class="empty-icon">▦</div><p>还没有交换机数据<br>请先在「交换机管理」添加交换机并执行「采集」，然后这里会按交换机展示发现的 VLAN 与网段</p></div>`;
+  }
+
+  async function loadList() {
+    let list;
+    try { list = (await api("/api/subnets")).items || []; }
+    catch (e) { return; }
+    const rows = list.map(x => {
+      const pct = x.usable ? Math.round((x.used / x.usable) * 100) : 0;
+      const cls = pct >= 85 ? "crit" : pct >= 60 ? "warn" : "";
+      return `<tr>
+        <td><b>${esc(x.name)}</b></td>
+        <td class="mono">${esc(x.cidr)}</td>
+        <td class="mono">${esc(x.gateway || "—")}</td>
+        <td style="min-width:170px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <div class="progress" style="flex:1"><i class="${cls}" style="width:${pct}%"></i></div>
+            <span class="num" style="white-space:nowrap">${x.used}/${x.usable} · ${pct}%</span>
+          </div>
+        </td>
+        <td>${esc(x.description || "—")}</td>
+        <td style="white-space:nowrap">
+          <a class="link-btn" href="#/app/subnet/${x.id}">网格视图</a>
+          <button class="link-btn act-export" data-id="${x.id}">导出 CSV</button>
+          <button class="link-btn act-edit" data-id="${x.id}">编辑</button>
+          <button class="link-btn danger act-del" data-id="${x.id}" data-name="${esc(x.name)}">删除</button>
+        </td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="6">
+      <div class="empty"><div class="empty-icon">◫</div><p>还没有子网，点击右上角「添加子网」开始<br>（掩码支持 /20 ~ /24，每个 /24 块对应一个 16×16 网格）</p>
+      <button class="btn btn-primary" onclick="document.getElementById('btn-add-subnet').click()">＋ 添加子网</button></div></td></tr>`;
+
+    page.querySelector("#sn-list").innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <h3 style="margin:0">全部子网</h3>
+        <div>
+          <button class="btn btn-ghost btn-sm" id="btn-import-csv">导入登记 CSV</button>
+        </div></div><div class="table-wrap"><table class="table">
+      <thead><tr><th>名称</th><th>网段</th><th>网关</th><th>IP 用量</th><th>描述</th><th style="width:210px">操作</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+    $("#btn-import-csv").onclick = () => openImportModal(loadList);
+
+    $$(".act-edit", page).forEach(b => b.onclick = async () => {
+      const item = list.find(x => x.id == b.dataset.id);
+      openSubnetModal(item, loadList);
+    });
+    $$(".act-del", page).forEach(b => b.onclick = async () => {
+      if (await confirmDialog(`确定删除子网「${b.dataset.name}」？其下手工登记信息将一并删除（ARP 数据保留）。`)) {
+        await api(`/api/subnets/${b.dataset.id}`, { method: "DELETE" });
+        toast("子网已删除", "success");
+        loadList();
+      }
+    });
+    $$(".act-export", page).forEach(b => b.onclick = async () => {
+      try {
+        const res = await fetch(`/api/subnets/${b.dataset.id}/export`, { headers: { Authorization: "Bearer " + store.token } });
+        if (!res.ok) { toast("导出失败", "error"); return; }
+        const blob = await res.blob();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `subnet-${b.dataset.id}.csv`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch (e) { toast("导出失败", "error"); }
+    });
+  }
+}
+
+function openSubnetModal(item, onSaved) {
+  const isEdit = !!item;
+  const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+  const ok = h(`<button class="btn btn-primary">${isEdit ? "保存" : "添加"}</button>`);
+  const m = openModal({
+    title: isEdit ? "编辑子网" : "添加子网",
+    body: `
+      <div class="field"><label>名称 *</label><input class="input" id="sn-name" value="${esc(item ? item.name : "")}" placeholder="如：办公网 / 服务器区"></div>
+      <div class="field"><label>网段（CIDR）*</label><input class="input mono" id="sn-cidr" value="${esc(item ? item.cidr : "")}" placeholder="如 192.168.1.0/24" ${isEdit ? "disabled title=\"网段创建后不可修改\"" : ""}></div>
+      <div class="field"><label>网关（可选）</label><input class="input mono" id="sn-gw" value="${esc(item ? item.gateway || "" : "")}" placeholder="如 192.168.1.1（网格中特殊标记）"></div>
+      <div class="field"><label>描述（可选）</label><input class="input" id="sn-desc" value="${esc(item ? item.description || "" : "")}" placeholder="用途说明"></div>
+      <div class="auth-tip" style="margin-top:4px">掩码支持 /20 ~ /24；超过 /24 的大网段将按每 256 个 IP 拆分为多个 16×16 网格展示。</div>`,
+    footer: [cancel, ok],
+  });
+  cancel.onclick = closeModal;
+  ok.onclick = async () => {
+    const body = {
+      name: $("#sn-name", m.body).value.trim(),
+      cidr: $("#sn-cidr", m.body).value.trim(),
+      gateway: $("#sn-gw", m.body).value.trim() || null,
+      description: $("#sn-desc", m.body).value.trim() || null,
+    };
+    if (!body.name || !body.cidr) { toast("请填写名称和网段", "error"); return; }
+    try {
+      if (isEdit) await api(`/api/subnets/${item.id}`, { method: "PUT", body });
+      else await api("/api/subnets", { method: "POST", body });
+      toast(isEdit ? "已保存" : "子网已添加", "success");
+      closeModal();
+      onSaved && onSaved();
+    } catch (e) { /* toast 已弹 */ }
+  };
+}
+
+/* ============================================================
+ * 视图：子网网格（16×16）
+ * ============================================================ */
+let _gridPage = null; /* 当前网格页数据（供弹窗使用） */
+let _pendingHighlight = null; /* 全局搜索跳转后要高亮的 IP */
+const VLAN_NONE = "__none__"; /* “未识别 VLAN”选项值（区别于“全部 VLAN”的空串） */
+
+/* ============================================================
+ * 视图:数据治理(设备明细在线完善 + 登记率 + 离线超期)
+ * ============================================================ */
+async function viewGovernance() {
+  const page = buildShell("governance");
+  page.innerHTML = pageHead("数据治理", "以行列形式完善全部设备的登记信息;点击表格单元格即可在线编辑",
+    `<button class="btn btn-ghost" id="gov-export">⬇ 导出当前清单 CSV</button>`)
+    + `<div id="gov-stats" style="margin-bottom:18px">加载中…</div>
+       <div class="card" style="margin-bottom:18px;padding:12px 18px">
+         <div class="toolbar-filters" style="gap:8px;flex-wrap:wrap">
+           <select class="input" id="gov-subnet" title="按子网筛选"><option value="0">全部子网</option></select>
+           <select class="input" id="gov-reg" title="登记状态">
+             <option value="all">全部登记状态</option><option value="no">未登记</option><option value="yes">已登记</option>
+           </select>
+           <select class="input" id="gov-online" title="在线状态">
+             <option value="all">全部在线状态</option><option value="up">在线</option><option value="down">离线</option>
+           </select>
+           <select class="input" id="gov-days" title="离线超过该天数才算超期">
+             <option value="30">超期≥30天</option><option value="7">超期≥7天</option>
+             <option value="14">超期≥14天</option><option value="60">超期≥60天</option>
+             <option value="90">超期≥90天</option>
+           </select>
+           <button class="btn btn-ghost" id="gov-overdue-btn" title="筛选离线超期设备">筛离线超期</button>
+           <input class="input" id="gov-kw" placeholder="搜索 IP / MAC / 主机名 / 使用人…" style="flex:1;min-width:170px">
+         </div>
+         <div class="muted" id="gov-hint" style="font-size:12px;margin-top:8px"></div>
+       </div>
+       <div class="card"><div id="gov-list">加载中…</div>
+         <div class="pager" id="gov-pager"></div></div>`;
+
+  const state = { p: 1, overdueOn: false };
+  let subnets = [];
+  let curFields = [];
+  let curRows = [];
+
+  const qs = () => {
+    const parts = ["page=" + state.p, "size=20",
+      "subnet_id=" + ($("#gov-subnet").value || 0),
+      "reg=" + $("#gov-reg").value,
+      "online=" + ($("#gov-online").value || "all")];
+    if (state.overdueOn) parts.push("overdue_days=" + $("#gov-days").value);
+    const kw = $("#gov-kw").value.trim();
+    if (kw) parts.push("keyword=" + encodeURIComponent(kw));
+    return parts.join("&");
+  };
+
+  const loadStats = async () => {
+    try {
+      const s = await api("/api/governance/stats?days=" + $("#gov-days").value);
+      const t = s.totals;
+      const cards = [
+        { label: "设备总数", value: t.devices, sub: `在线 ${t.online} · 离线 ${t.offline}`, cls: "c-blue" },
+        { label: "已登记", value: t.registered, sub: "含已登记/已保留", cls: "c-cyan" },
+        { label: "登记率", value: t.rate + "%", sub: `未登记 ${t.unregistered} 台`, cls: t.rate >= 80 ? "c-green" : t.rate >= 40 ? "c-violet" : "c-violet" },
+        { label: `离线超期(≥${t.overdue_days}天)`, value: t.offline_overdue, sub: "可筛选后批量核对回收", cls: t.offline_overdue ? "c-cyan" : "c-green" },
+      ];
+      $("#gov-stats").innerHTML = `<div class="stat-grid">${cards.map(c =>
+        `<div class="stat-card"><div class="stat-icon ${c.cls}">${ICONS.doc}</div>
+         <div><div class="stat-value num">${c.value}</div><div class="stat-label">${c.label}</div><div class="stat-sub">${c.sub}</div></div></div>`).join("")}</div>
+        <div class="card" style="padding:12px 18px"><b style="font-size:13px">各子网登记率</b>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px 22px;margin-top:8px">
+          ${(s.subnets || []).slice(0, 12).map(d => `<div class="occ-row">
+            <div class="occ-top"><b>${esc(d.subnet.name)}</b>
+              <span class="mono" style="font-size:11.5px;color:var(--dim)">${esc(d.subnet.cidr)} · ${d.registered}/${d.devices}${d.overdue ? ` · 超期${d.overdue}` : ""}</span></div>
+            <div class="progress"><i class="${d.rate >= 80 ? "" : d.rate >= 40 ? "warn" : "crit"}" style="width:${d.rate}%"></i></div>
+          </div>`).join("") || '<span class="muted">暂无数据</span>'}</div></div>`;
+    } catch (e) { /* toast 已弹 */ }
+  };
+
+  const renderList = data => {
+    curRows = data.items || [];
+    const fd = curFields = data.fields || [];
+    const rows = curRows.map(x => `
+      <tr>
+        <td class="mono"><b>${esc(x.ip)}</b></td>
+        <td>${x.online ? '<span class="badge ok">在线</span>'
+            : `<span class="badge err" title="最近在线 ${fmtDT(x.last_seen)}">离线${x.offline_days != null ? " " + Math.round(x.offline_days) + "天" : ""}</span>`}</td>
+        <td style="font-size:12px;color:var(--muted)">${esc((x.subnet || {}).name || "—")}</td>
+        <td class="mono" style="font-size:11.5px">${fmtMac(x.mac || "")}<div class="port-vendor">${esc(x.vendor || "")}</div></td>
+        <td style="font-size:12px">${x.registered
+          ? '<span class="badge info">已登记</span>' : '<span class="badge neu">未登记</span>'}</td>
+        <td class="gov-edit" data-ip="${esc(x.ip)}" data-f="hostname" data-sid="${(x.subnet || {}).id || ""}"
+            title="点击编辑;保存后自动登记">${esc(x.record.hostname || "＋")}</td>
+        ${fd.map(f => `<td class="gov-edit" data-ip="${esc(x.ip)}" data-f="${esc(f.key)}" data-sid="${(x.subnet || {}).id || ""}"
+            title="点击编辑">${esc((x.record.fields || {})[f.key] || "＋")}</td>`).join("")}
+      </tr>`).join("") || `<tr><td colspan="${6 + fd.length}" style="text-align:center;color:var(--dim);padding:26px">没有符合条件的设备</td></tr>`;
+    $("#gov-list").innerHTML = `<div class="table-wrap"><table class="table" style="font-size:13px">
+      <thead><tr><th>IP 地址</th><th>状态</th><th>子网</th><th>MAC / 厂商</th><th>登记</th><th>主机名</th>
+      ${fd.map(f => `<th>${esc(f.label)}</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+    $("#gov-pager").innerHTML = `<span>共 ${data.total} 台 · 第 ${data.page}/${data.pages || 1} 页</span>
+      <div class="pg-btns">
+        <button class="btn btn-ghost btn-sm" id="gov-prev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+        <button class="btn btn-ghost btn-sm" id="gov-next" ${data.page >= (data.pages || 1) ? "disabled" : ""}>下一页</button>
+      </div>`;
+    $("#gov-prev").onclick = () => { state.p--; load(); };
+    $("#gov-next").onclick = () => { state.p++; load(); };
+    bindEdits();
+  };
+
+  const load = async () => {
+    const el = $("#gov-list");
+    try {
+      const data = await api("/api/governance/ips?" + qs());
+      renderList(data);
+      const parts = [];
+      if (state.overdueOn) parts.push("离线超期筛选中(点「筛离线超期」取消)");
+      parts.push("点击「主机名/字段」单元格在线完善,保存后自动标记为已登记");
+      $("#gov-hint").textContent = parts.join(" · ");
+    } catch (e) { if (el) el.innerHTML = `<div class="muted-box">加载失败</div>`; }
+  };
+
+  /* 行内编辑:回车保存 / Esc 取消(PATCH 为全量覆盖,带整行现值) */
+  const bindEdits = () => {
+    $$(".gov-edit").forEach(td => td.onclick = () => {
+      if (td.querySelector("input")) return;
+      const ip = td.dataset.ip, f = td.dataset.f, sid = parseInt(td.dataset.sid, 10);
+      const row = curRows.find(x => x.ip === ip);
+      if (!row || !sid) return;
+      const hostname0 = row.record.hostname || "";
+      const fields0 = Object.assign({}, row.record.fields || {});
+      const isHost = f === "hostname";
+      const cur = isHost ? hostname0 : (fields0[f] || "");
+      const restore = () => { td.textContent = cur || "＋"; };
+      td.innerHTML = `<input class="input" value="${esc(cur)}" style="width:100%;padding:3px 8px;font-size:12.5px">`;
+      const input = td.querySelector("input");
+      input.focus(); input.select();
+      let done = false;
+      const commit = async save => {
+        if (done) return;
+        done = true;
+        const val = save ? input.value.trim() : null;
+        if (val === null || val === cur) { restore(); return; }
+        const body = {
+          status: "registered",
+          hostname: isHost ? val : hostname0,
+          description: row.record.description || "",
+          fields: Object.assign({}, fields0, isHost ? {} : { [f]: val }),
+        };
+        try {
+          await api(`/api/subnets/${sid}/ips/${ip}`, { method: "PATCH", body });
+          toast("已保存并登记", "success");
+          load(); loadStats();
+        } catch (e) { restore(); }
+      };
+      input.addEventListener("keydown", e => {
+        if (e.key === "Enter") commit(true);
+        else if (e.key === "Escape") commit(false);
+        e.stopPropagation();
+      });
+      input.addEventListener("blur", () => commit(true));
+    });
+  };
+
+  /* 初始化:子网下拉 + 事件 */
+  try {
+    const s = await api("/api/subnets");
+    subnets = s.items || [];
+    $("#gov-subnet").innerHTML = '<option value="0">全部子网</option>'
+      + subnets.map(x => `<option value="${x.id}">${esc(x.name)} · ${esc(x.cidr)}</option>`).join("");
+  } catch (e) { /* toast 已弹 */ }
+  $("#gov-subnet").onchange = () => { state.p = 1; load(); loadStats(); };
+  $("#gov-reg").onchange = () => { state.p = 1; load(); };
+  $("#gov-online").onchange = () => { state.p = 1; load(); };
+  $("#gov-days").onchange = () => { state.p = 1; loadStats(); if (state.overdueOn) load(); };
+  $("#gov-kw").addEventListener("input", debounce(() => { state.p = 1; load(); }, 250));
+  $("#gov-overdue-btn").onclick = () => {
+    state.overdueOn = !state.overdueOn;
+    $("#gov-online").value = "down";
+    $("#gov-overdue-btn").classList.toggle("btn-primary", state.overdueOn);
+    $("#gov-overdue-btn").classList.toggle("btn-ghost", !state.overdueOn);
+    state.p = 1; load();
+  };
+  $("#gov-export").onclick = async () => {
+    try {
+      const res = await fetch("/api/governance/export?" + qs(), { headers: { Authorization: "Bearer " + store.token } });
+      if (!res.ok) { toast("导出失败", "error"); return; }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "governance-" + (state.overdueOn ? "overdue-" : "") + new Date().toISOString().slice(0, 10) + ".csv";
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast("清单已导出", "success");
+    } catch (e) { toast("导出失败:" + e.message, "error"); }
+  };
+  await loadStats();
+  await load();
+}
+
+/* ============================================================
+ * 视图:巡检报告(自动/手动生成 + 查看 + 导出 HTML)
+ * ============================================================ */
+async function viewReports() {
+  const page = buildShell("reports");
+  page.innerHTML = pageHead("巡检报告", "周期性运维快照:设备变化 / 安全事件 / 网段健康 / 采集状况",
+    `<button class="btn btn-primary" id="rp-gen">⟳ 生成本周报告</button>`)
+    + `<div class="card" style="margin-bottom:18px;padding:12px 18px">
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+          <div class="field" style="min-width:130px"><label>自动生成</label>
+            <select class="input" id="rp-enabled">
+              <option value="1">启用</option><option value="0">停用</option>
+            </select></div>
+          <div class="field" style="width:140px"><label>周期（天）</label>
+            <input class="input num" id="rp-interval" value="7"></div>
+          <div class="field" style="width:140px"><label>保留份数</label>
+            <input class="input num" id="rp-keep" value="12"></div>
+          <button class="btn btn-primary" id="rp-save">保存设置</button>
+          <span class="muted" id="rp-last" style="font-size:12px"></span>
+        </div>
+      </div>
+      <div class="card"><div id="rp-list">加载中…</div>
+        <div class="pager" id="rp-pager"></div></div>`;
+
+  let pageNo = 1;
+
+  const loadList = async () => {
+    try {
+      const data = await api(`/api/reports?page=${pageNo}&size=15`);
+      const rows = (data.items || []).map(x => `<tr>
+        <td><b>${esc(x.title)}</b>
+          ${x.source === "auto" ? '<span class="badge ok">自动</span>' : '<span class="badge neu">手动</span>'}</td>
+        <td class="mono" style="font-size:12px">${fmtDT(x.period_start)}<br>~ ${fmtDT(x.period_end)}</td>
+        <td style="font-size:12px;color:var(--muted)">${fmtDT(x.created_at)}</td>
+        <td style="white-space:nowrap">
+          <button class="link-btn rp-view" data-id="${x.id}">查看</button>
+          <button class="link-btn rp-html" data-id="${x.id}">导出 HTML</button>
+          <button class="link-btn danger rp-del" data-id="${x.id}" data-name="${esc(x.title)}">删除</button>
+        </td></tr>`).join("") || `<tr><td colspan="4" style="text-align:center;color:var(--dim);padding:26px">暂无报告;点右上「生成本周报告」立即生成一份</td></tr>`;
+      $("#rp-list").innerHTML = `<div class="table-wrap"><table class="table">
+        <thead><tr><th>报告</th><th>统计周期</th><th>生成时间</th><th style="width:170px">操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+      $("#rp-pager").innerHTML = `<span>共 ${data.total} 份 · 第 ${data.page}/${data.pages || 1} 页</span>
+        <div class="pg-btns">
+          <button class="btn btn-ghost btn-sm" id="rp-prev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+          <button class="btn btn-ghost btn-sm" id="rp-next" ${data.page >= (data.pages || 1) ? "disabled" : ""}>下一页</button>
+        </div>`;
+      $("#rp-prev").onclick = () => { pageNo--; loadList(); };
+      $("#rp-next").onclick = () => { pageNo++; loadList(); };
+      $$(".rp-view").forEach(b => b.onclick = () => openReportModal(parseInt(b.dataset.id, 10)));
+      $$(".rp-html").forEach(b => b.onclick = () => downloadReportHtml(parseInt(b.dataset.id, 10)));
+      $$(".rp-del").forEach(b => b.onclick = async () => {
+        if (await confirmDialog(`确定删除「${b.dataset.name}」?`, { danger: true })) {
+          try { await api(`/api/reports/${b.dataset.id}`, { method: "DELETE" }); loadList(); } catch (e) {}
+        }
+      });
+    } catch (e) { $("#rp-list").innerHTML = `<div class="muted-box">加载失败</div>`; }
+  };
+
+  const loadCfg = async () => {
+    try {
+      const c = await api("/api/reports/config", { silent: true });
+      $("#rp-enabled").value = c.enabled ? "1" : "0";
+      $("#rp-interval").value = c.interval_days || 7;
+      $("#rp-keep").value = c.keep || 12;
+      $("#rp-last").textContent = c.last_run ? `上次自动生成:${fmtDT(c.last_run)}` : "尚未自动生成过";
+    } catch (e) { /* 静默 */ }
+  };
+
+  $("#rp-save").onclick = async () => {
+    const body = {
+      enabled: $("#rp-enabled").value === "1",
+      interval_days: parseInt($("#rp-interval").value, 10) || 7,
+      keep: parseInt($("#rp-keep").value, 10) || 12,
+    };
+    try {
+      await api("/api/reports/config", { method: "POST", body });
+      toast(body.enabled ? `自动巡检已启用:每 ${body.interval_days} 天一份,保留 ${body.keep} 份` : "自动巡检已停用", "success");
+      loadCfg();
+    } catch (e) { /* toast 已弹 */ }
+  };
+
+  $("#rp-gen").onclick = async () => {
+    const btn = $("#rp-gen");
+    btn.disabled = true; btn.textContent = "生成中…";
+    try {
+      const r = await api("/api/reports/generate?days=7", { method: "POST" });
+      const s = r.summary || {};
+      toast(`报告已生成:${s.devices} 台设备 · 新增 ${s.new_devices} · 下线 ${s.gone_devices} · 冲突 ${s.conflicts}`, "success");
+      pageNo = 1;
+      loadList();
+      openReportModal(r.id);
+    } catch (e) { /* toast 已弹 */ }
+    btn.disabled = false; btn.textContent = "⟳ 生成本周报告";
+  };
+
+  await loadCfg();
+  await loadList();
+}
+
+const downloadReportHtml = async id => {
+  try {
+    const res = await fetch(`/api/reports/${id}/export`, { headers: { Authorization: "Bearer " + store.token } });
+    if (!res.ok) { toast("导出失败", "error"); return; }
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "inspect-report-" + id + ".html";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast("HTML 已导出,浏览器打开可直接打印为 PDF", "success");
+  } catch (e) { toast("导出失败:" + e.message, "error"); }
+};
+
+async function openReportModal(id) {
+  let data;
+  try { data = await api(`/api/reports/${id}`); }
+  catch (e) { return; }
+  const c = data.content || {};
+  const s = c.summary || {};
+  const m = openModal({ title: data.title, wide: true,
+    body: `<div id="rp-body"></div>`,
+    footer: [h(`<button class="btn btn-ghost">关闭</button>`),
+             h(`<button class="btn btn-primary">导出 HTML</button>`)] });
+  m.root.querySelector(".btn-ghost").onclick = m.close;
+  m.root.querySelector(".btn-primary").onclick = () => downloadReportHtml(id);
+  const cards = [
+    [s.devices, "设备总数", `在线 ${s.online} · 离线 ${s.offline}`],
+    [s.rate + "%", "登记率", `已登记 ${s.registered} 台`],
+    [s.new_devices, "本期新增", `下线 ${s.gone_devices}`],
+    [s.conflicts, "IP 冲突", "当前在线冲突"],
+    [s.mac_changes, "改 IP 记录", `待确认 ${s.mac_pending}`],
+    [s.port_events, "端口变化", `上下线 ${s.online_events}/${s.offline_events} 次`],
+  ];
+  const devRows = list => (list || []).map(x => `<tr>
+      <td class="mono">${esc(x.ip)}</td>
+      <td>${x.online ? '<span class="badge ok">在线</span>' : `<span class="badge err">离线${x.offline_days != null ? " " + Math.round(x.offline_days) + "天" : ""}</span>`}</td>
+      <td>${esc(x.vendor || "—")}</td><td>${esc(x.hostname || "")}</td>
+      <td style="font-size:12px;color:var(--muted)">${fmtDT(x.last_seen)}</td></tr>`).join("")
+    || `<tr><td colspan="5" style="text-align:center;color:var(--dim);padding:18px">无</td></tr>`;
+  const mcRows = (c.mac_changes || []).map(x => `<tr>
+      <td class="mono">${esc(x.old_ip)} → ${esc(x.new_ip)}</td>
+      <td>${fmtMac(x.mac || "")} · ${esc(x.vendor || "")}</td>
+      <td>${esc(x.switch_name || "")}</td><td style="font-size:12px">${fmtDT(x.occurred_at)}</td>
+      <td>${x.confirmed ? '<span class="badge ok">已确认</span>' : '<span class="badge warn">待确认</span>'}</td></tr>`).join("")
+    || `<tr><td colspan="5" style="text-align:center;color:var(--dim);padding:18px">本期无改 IP 记录</td></tr>`;
+  const snRows = (c.subnets || []).map(x => `<tr>
+      <td>${esc(x.name)}</td><td class="mono" style="font-size:12px">${esc(x.cidr)}</td>
+      <td class="num">${x.used}/${x.usable}(${x.occupancy}%)</td>
+      <td class="num">${x.devices}</td><td class="num">${x.registered}</td>
+      <td class="num">${x.rate}%</td></tr>`).join("");
+  const coRows = (c.collects || []).map(x => `<tr>
+      <td>${esc(x.switch)}</td><td class="num" style="color:var(--green)">${x.ok}</td>
+      <td class="num" style="color:${x.fail ? "var(--red)" : "inherit"}">${x.fail}</td>
+      <td style="font-size:12px;color:var(--muted)">${fmtDT(x.last)}</td></tr>`).join("")
+    || `<tr><td colspan="4" style="text-align:center;color:var(--dim);padding:18px">本期无采集</td></tr>`;
+  $("#rp-body", m.root).innerHTML = `
+    <div class="muted" style="font-size:12px;margin-bottom:12px">
+      统计周期 ${fmtDT(c.period && c.period.start)} ~ ${fmtDT(c.period && c.period.end)}
+      (共 ${(c.period && c.period.days) || 7} 天) · 生成于 ${fmtDT(data.created_at)}</div>
+    <div class="stat-grid" style="margin-bottom:16px">${cards.map(c2 => `
+      <div class="stat-card"><div class="stat-icon c-cyan">${ICONS.pulse}</div>
+      <div><div class="stat-value num">${c2[0]}</div><div class="stat-label">${c2[1]}</div>
+      <div class="stat-sub">${c2[2]}</div></div></div>`).join("")}</div>
+    <h3 style="font-size:13.5px">本期新增设备(${(c.new_devices || []).length})</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>IP</th><th>状态</th><th>厂商</th><th>主机名</th><th>最近在线</th></tr></thead><tbody>${devRows(c.new_devices)}</tbody></table></div>
+    <h3 style="font-size:13.5px">本期下线设备(${(c.gone_devices || []).length})</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>IP</th><th>状态</th><th>厂商</th><th>主机名</th><th>最近在线</th></tr></thead><tbody>${devRows(c.gone_devices)}</tbody></table></div>
+    <h3 style="font-size:13.5px">离线超期 ≥${s.overdue_days || 30} 天(${(c.overdue || []).length})</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>IP</th><th>状态</th><th>厂商</th><th>主机名</th><th>最近在线</th></tr></thead><tbody>${devRows(c.overdue)}</tbody></table></div>
+    <h3 style="font-size:13.5px">改 IP 记录(${(c.mac_changes || []).length})</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>变化</th><th>MAC · 厂商</th><th>交换机</th><th>时间</th><th>确认</th></tr></thead><tbody>${mcRows}</tbody></table></div>
+    <h3 style="font-size:13.5px">各网段健康</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>子网</th><th>网段</th><th>占用</th><th>ARP 设备</th><th>已登记</th><th>登记率</th></tr></thead><tbody>${snRows}</tbody></table></div>
+    <h3 style="font-size:13.5px">采集状况(成功 ${s.collect_ok || 0} / 失败 ${s.collect_fail || 0})</h3>
+    <div class="table-wrap"><table class="table"><thead><tr><th>交换机</th><th>成功</th><th>失败</th><th>最近采集</th></tr></thead><tbody>${coRows}</tbody></table></div>`;
+}
+
+async function viewSubnetGrid(subnetId) {
+  const page = buildShell("subnets");
+  page.innerHTML = pageHead("子网网格", "加载中…");
+  let g;
+  try { g = await api(`/api/subnets/${subnetId}/grid`); }
+  catch (e) { return; }
+  _gridPage = { subnetId, reload: () => viewSubnetGrid(subnetId) };
+  const s = g.subnet;
+  const t = g.totals || {};
+  const occ = t.usable ? Math.round((t.used / t.usable) * 1000) / 10 : 0;
+
+  const cellMap = {};
+
+  /* 交换机 / VLAN 固定切换控件：选项来自全系统 ARP 数据（flows）。
+     纯导航：选中后跳转到对应子网，落地始终是 全部交换机/全部 VLAN 的完整网格 */
+  const flows = (g.nav && g.nav.flows) || [];
+  const hereCount = pred => flows
+    .filter(f => f.subnet === subnetId && pred(f))
+    .reduce((s, f) => s + f.count, 0);
+  const swNames = Array.from(new Set(flows.map(f => f.switch)))
+    .sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  const vlanList = Array.from(new Set(flows.map(f => f.vlan)))
+    .sort((a, b) => ((a === "" ? 1e9 : parseInt(a, 10) || 0)
+      - (b === "" ? 1e9 : parseInt(b, 10) || 0)) || a.localeCompare(b));
+
+  /* 格子是否匹配搜索关键字（仅搜索框过滤使用；网格格式固定为全量视图） */
+  const matchCell = (c, kw) => {
+    if (kw && c.ip.indexOf(kw) === -1) return false;
+    return true;
+  };
+
+  const blocksHtml = g.blocks.map(b => `
+    <div class="card block-panel" data-net="${esc(b.network)}">
+      <div class="block-head">
+        <span class="block-net mono">${esc(b.network)}</span>
+        <span class="block-stat">已用 ${b.used} / ${b.usable} · ${b.usable ? Math.round(b.used / b.usable * 100) : 0}%</span>
+      </div>
+      <div class="ip-grid">
+        ${b.cells.map(c => {
+          cellMap[c.ip] = c;
+          return `<div class="cell s-${c.status} ${c.is_gateway ? "is-gateway" : ""} ${c.conflict ? "conflict" : ""}" data-ip="${c.ip}" title="">${c.label}</div>`;
+        }).join("")}
+      </div>
+    </div>`).join("");
+
+  page.innerHTML = `
+    ${pageHead(
+      `<a href="#/app/subnets" style="color:var(--muted);font-size:14px;font-weight:400;margin-right:8px">← 返回</a>${esc(s.name)} <span class="mono" style="font-size:14px;color:var(--muted);font-weight:400">${esc(s.cidr)}</span>`,
+      `${s.gateway ? "网关 " + esc(s.gateway) + " · " : ""}${s.description ? esc(s.description) + " · " : ""}已用 <b class="num">${t.used || 0}</b> / 可用 <b class="num">${t.usable || 0}</b>（${occ}%）`,
+      `<input class="input" id="grid-search" placeholder="搜索 IP，如 .100">
+       <button class="btn btn-ghost" id="grid-refresh">⟳ 刷新</button>`
+    )}
+    <div class="card grid-toolbar" style="margin-bottom:18px;padding:12px 18px">
+      <div class="legend">
+        <span class="lg"><i class="sw sw-free"></i>空闲 <b class="lg-cnt" data-k="free">0</b></span>
+        <span class="lg"><i class="sw sw-inuse"></i>在线占用（ARP） <b class="lg-cnt" data-k="in_use">0</b></span>
+        <span class="lg"><i class="sw sw-conflict"></i>IP 冲突 <b class="lg-cnt" data-k="conflict">0</b></span>
+        <span class="lg"><i class="sw sw-registered"></i>已登记 <b class="lg-cnt" data-k="registered">0</b></span>
+        <span class="lg"><i class="sw sw-reserved"></i>已保留 <b class="lg-cnt" data-k="reserved">0</b></span>
+        <span class="lg"><i class="sw sw-offline"></i>离线（曾在线） <b class="lg-cnt" data-k="offline">0</b></span>
+        <span class="lg"><i class="sw sw-special"></i>网络/广播地址 <b class="lg-cnt" data-k="special">0</b></span>
+        <span class="lg"><i class="sw sw-gateway"></i>网关 <b class="lg-cnt" data-k="gateway">0</b></span>
+      </div>
+      ${flows.length ? `
+      <div class="toolbar-filters">
+        <select class="input" id="grid-switch" title="切换 / 筛选来源交换机">
+          <option value="">全部交换机</option>
+          ${swNames.map(n => {
+            const here = hereCount(f => f.switch === n);
+            return `<option value="${esc(n)}">${esc(n)}${here ? ` · 本网段 ${here}` : ""}</option>`;
+          }).join("")}
+        </select>
+        <select class="input" id="grid-vlan" title="切换 / 筛选 VLAN">
+          <option value="">全部 VLAN</option>
+          ${vlanList.map(v => {
+            const here = hereCount(f => f.vlan === v);
+            return `<option value="${v === "" ? VLAN_NONE : esc(v)}">${v === "" ? "未识别 VLAN" : "VLAN " + esc(v)}${here ? ` · 本网段 ${here}` : ""}</option>`;
+          }).join("")}
+        </select>
+      </div>` : ""}
+      <div class="toolbar-right">
+        <span id="filter-hint" style="font-size:12px;color:var(--dim)">悬停查看详情 · 点击登记/保留</span>
+      </div>
+    </div>
+    <div id="grid-blocks"></div>`;
+  $("#grid-blocks").innerHTML = blocksHtml;
+  _gridPage.cellMap = cellMap;
+  _gridPage.fields = g.fields || [];
+
+  /* Tooltip（事件委托） */
+  const gridRoot = $("#grid-blocks");
+  gridRoot.addEventListener("mousemove", e => {
+    const cell = e.target.closest(".cell");
+    if (!cell) { hideTooltip(); return; }
+    const c = cellMap[cell.dataset.ip];
+    if (!c) { hideTooltip(); return; }
+    showTooltip(e.clientX, e.clientY, buildCellTip(c));
+  });
+  gridRoot.addEventListener("mouseleave", hideTooltip);
+  gridRoot.addEventListener("click", e => {
+    const cell = e.target.closest(".cell");
+    if (!cell) return;
+    const c = cellMap[cell.dataset.ip];
+    if (!c || c.status === "special") return;
+    openIpModal(c);
+  });
+
+  /* 图例数量随当前可见格子实时更新（网关/冲突为附加标记，单独计数） */
+  const updateLegend = cells => {
+    const cnt = { free: 0, in_use: 0, offline: 0, registered: 0, reserved: 0, special: 0, gateway: 0, conflict: 0 };
+    cells.forEach(c => {
+      if (c.status in cnt) cnt[c.status] += 1;
+      if (c.is_gateway) cnt.gateway += 1;
+      if (c.conflict) cnt.conflict += 1;
+    });
+    $$(".lg-cnt").forEach(b => { b.textContent = cnt[b.dataset.k] || 0; });
+  };
+  updateLegend(Object.values(cellMap));
+
+  /* 搜索框过滤：不匹配的格子淡出（唯一的临时过滤，页面默认格式固定为全量视图）。
+     同步执行，不做防抖——过滤上千格子仅 1~2ms，而浏览器对后台/隐藏页面的
+     setTimeout 有节流，防抖会导致切走面板后过滤/恢复迟迟不生效 */
+  const runFilters = () => {
+    const kw = ($("#grid-search").value || "").trim();
+    const visible = [];
+    $$(".cell", gridRoot).forEach(el => {
+      const ok = matchCell({ ip: el.dataset.ip }, kw);
+      el.classList.toggle("hidden-cell", !ok);
+      if (ok) visible.push(cellMap[el.dataset.ip] || {});
+    });
+    updateLegend(visible);
+    const hint = $("#filter-hint");
+    if (hint) hint.textContent = kw
+      ? `筛选匹配 ${visible.length} 个 IP（清空恢复全部）`
+      : "悬停查看详情 · 点击登记/保留";
+  };
+  /* 交换机 / VLAN 下拉：纯导航。跳转到匹配地址数最多的子网并显示其完整网格；
+     目标就是当前子网时，恢复“全部”并提示本网段命中数，网格保持全量不动。
+     切换交换机时清空 VLAN 选择（VLAN 归属交换机，避免无效组合） */
+  const onNavChange = (who) => {
+    const swEl = $("#grid-switch"), vlanEl = $("#grid-vlan");
+    if (who === "switch" && vlanEl && vlanEl.value) vlanEl.value = "";
+    const sw = swEl ? swEl.value : "";
+    const vlanSel = vlanEl ? vlanEl.value : "";
+    const hasVlan = vlanSel !== "";
+    const vlanKey = vlanSel === VLAN_NONE ? "" : vlanSel;
+    const setHint = msg => {
+      const hint = $("#filter-hint");
+      if (hint) hint.textContent = msg;
+    };
+    if (!sw && !hasVlan) { setHint("悬停查看详情 · 点击登记/保留"); return; }
+    const cand = flows.filter(f =>
+      (!sw || f.switch === sw) && (!hasVlan || f.vlan === vlanKey));
+    if (!cand.length) {
+      if (swEl) swEl.value = "";
+      if (vlanEl) vlanEl.value = "";
+      setHint("该条件下暂无采集数据"); return;
+    }
+    const best = cand.reduce((a, b) => (b.count > a.count ? b : a));
+    if (best.subnet === subnetId) {
+      /* 命中数据就在当前子网：网格已是答案，恢复“全部”保持固定格式 */
+      const here = hereCount(f => (!sw || f.switch === sw) && (!hasVlan || f.vlan === vlanKey));
+      if (swEl) swEl.value = "";
+      if (vlanEl) vlanEl.value = "";
+      setHint(`该选择的数据就在本网段（${here} 个地址），已显示全部`);
+      return;
+    }
+    location.hash = `#/app/subnet/${best.subnet}`; /* 落地为完整网格视图 */
+  };
+  $("#grid-search").addEventListener("input", runFilters);
+  if ($("#grid-vlan")) $("#grid-vlan").addEventListener("change", () => onNavChange("vlan"));
+  if ($("#grid-switch")) $("#grid-switch").addEventListener("change", () => onNavChange("switch"));
+
+  /* 全局搜索跳转过来：滚动到目标 IP 格子并高亮 */
+  if (_pendingHighlight) {
+    const ip = _pendingHighlight;
+    _pendingHighlight = null;
+    const el = gridRoot.querySelector(`.cell[data-ip="${ip}"]`);
+    if (el) {
+      el.scrollIntoView({ block: "center" });
+      el.classList.add("hl");
+      const search = $("#grid-search");
+      if (search) { search.value = ip; search.dispatchEvent(new Event("input")); }
+      setTimeout(() => el.classList.remove("hl"), 4000);
+    }
+  }
+  $("#grid-refresh").onclick = () => viewSubnetGrid(subnetId);
+}
+
+function buildCellTip(c) {
+  const color = STATUS_TT_COLOR[c.status] || "#93a5c4";
+  let html = `<div class="tt-ip"><span class="mono">${esc(c.ip)}</span>
+    <span class="tt-status" style="color:${color};border-color:${color}55;background:${color}18">${STATUS_TEXT[c.status] || c.status}${c.is_gateway ? " · 网关" : ""}</span></div>`;
+  if (c.conflict) {
+    const cl = (c.arp || []).filter(a => a.online);
+    html += `<div class="tt-conflict">⚠ IP 冲突：多个设备同时使用该地址<br>${cl.map(a =>
+      `<span class="mono">${fmtMac(a.mac)}</span>（${esc(a.vendor || "未知厂商")} · ${esc(a.switch_name)}）`).join("<br>")}</div>`;
+  }
+  const arp = (c.arp && c.arp[0]) || null;
+  if (arp) {
+    html += `<div class="tt-sec"><div class="tt-sec-label">ARP 数据（${c.arp.length > 1 ? c.arp.length + " 处来源，显示最新" : "最新采集"}）</div>
+      <div class="tt-row"><span>状态</span><b style="color:${arp.online ? "#16a34a" : "#ef4444"}">${arp.online ? "在线" : "离线"}</b></div>
+      <div class="tt-row"><span>MAC</span><b class="mono">${fmtMac(arp.mac)}</b></div>
+      <div class="tt-row"><span>厂商</span><b>${esc(arp.vendor || "—")}</b></div>
+      <div class="tt-row"><span>VLAN</span><b>${esc(arp.vlan || "—")}</b></div>
+      <div class="tt-row"><span>接口</span><b>${esc(arp.interface || "—")}</b></div>
+      <div class="tt-row"><span>来源</span><b>${esc(arp.switch_name || "—")}</b></div>
+    ${arp.online
+      ? `<div class="tt-row"><span>首次发现</span><b>${fmtDT(arp.collected_at)}</b></div>
+         <div class="tt-row"><span>最近采集</span><b>${fmtDT(arp.last_seen_at)}</b></div>`
+      : `<div class="tt-row"><span>首次发现</span><b>${fmtDT(arp.collected_at)}</b></div>
+         <div class="tt-row"><span>最近在线</span><b>${fmtDT(arp.last_seen_at)}</b></div>`}</div>`;
+  }
+  if (c.record) {
+    html += `<div class="tt-sec"><div class="tt-sec-label">登记信息</div>
+      <div class="tt-row"><span>主机名</span><b>${esc(c.record.hostname || "—")}</b></div>
+      <div class="tt-row"><span>描述</span><b>${esc(c.record.description || "—")}</b></div>`;
+    const fdefs = (_gridPage && _gridPage.fields) || [];
+    const fv = c.record.fields || {};
+    fdefs.forEach(f => {
+      if (fv[f.key]) html += `<div class="tt-row"><span>${esc(f.label)}</span><b>${esc(fv[f.key])}</b></div>`;
+    });
+    html += `</div>`;
+  }
+  return html;
+}
+
+function openIpModal(c) {
+  const arp = (c.arp && c.arp[0]) || null;
+  const fdefs = (_gridPage && _gridPage.fields) || [];
+  const fv = (c.record && c.record.fields) || {};
+  const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+  const ok = h(`<button class="btn btn-primary">保存</button>`);
+  const m = openModal({
+    title: `IP 详情 · ${c.ip}`,
+    wide: fdefs.length > 2,
+    body: `
+      ${c.conflict ? `<div class="conflict-box"><b>⚠ IP 地址冲突</b>：以下设备正同时使用该地址，请尽快处理
+        ${(c.arp || []).filter(a => a.online).map(a => `
+          <div class="conflict-mac"><span class="mono">${fmtMac(a.mac)}</span>
+            <span>${esc(a.vendor || "未知厂商")}</span><span>${esc(a.switch_name)} · ${esc(a.interface || "—")}</span></div>`).join("")}
+        </div>` : ""}
+      ${arp
+        ? `<div class="arp-box"><div class="tt-sec-label">ARP 实时数据</div>
+            <div class="arp-row"><span>状态</span><b style="color:${arp.online ? "#16a34a" : "#ef4444"}">${arp.online ? "在线" : "离线（最近在线 " + fmtDT(arp.last_seen_at) + "）"}</b></div>
+            <div class="arp-row"><span>MAC</span><b class="mono">${fmtMac(arp.mac)}</b></div>
+            <div class="arp-row"><span>厂商</span><b>${esc(arp.vendor || "—")}</b></div>
+            <div class="arp-row"><span>VLAN</span><b>${esc(arp.vlan || "—")}</b></div>
+            <div class="arp-row"><span>接口</span><b>${esc(arp.interface || "—")}</b></div>
+            <div class="arp-row"><span>来源交换机</span><b>${esc(arp.switch_name || "—")}</b></div>
+            <div class="arp-row"><span>首次发现</span><b>${fmtDT(arp.collected_at)}</b></div>
+            <div class="arp-row"><span>${arp.online ? "最近采集" : "最近在线"}</span><b>${fmtDT(arp.last_seen_at)}</b></div></div>`
+        : `<div class="arp-box muted-box">ARP 表中暂无记录（当前未在线）</div>`}
+      <div class="tl-head">设备时间线 · 上线 / 离线 / MAC 变更</div>
+      <div id="ip-timeline" class="timeline"><span class="tl-empty">加载中…</span></div>
+      <div class="field"><label>登记状态</label>
+        <select class="input" id="ip-status">
+          <option value="registered">已登记（记录用途信息）</option>
+          <option value="reserved">已保留（预留/禁用）</option>
+          <option value="free">释放（清除登记信息）</option>
+        </select></div>
+      <div class="field"><label>主机名</label><input class="input" id="ip-hostname" value="${esc(c.record ? c.record.hostname || "" : "")}" placeholder="如 web-server-01"></div>
+      <div class="field"><label>描述</label><input class="input" id="ip-desc" value="${esc(c.record ? c.record.description || "" : "")}" placeholder="用途、负责人等"></div>
+      ${fdefs.map(f => `<div class="field"><label>${esc(f.label)}</label>
+        <input class="input ip-extra" data-key="${esc(f.key)}" value="${esc(fv[f.key] || "")}" placeholder="${esc(f.label)}"></div>`).join("")}`,
+    footer: [cancel, ok],
+  });
+  $("#ip-status", m.body).value = c.record ? c.record.status : "registered";
+  loadTimeline($("#ip-timeline", m.body), c.ip);
+  cancel.onclick = closeModal;
+  ok.onclick = async () => {
+    const fields = {};
+    $$(".ip-extra", m.body).forEach(el => { fields[el.dataset.key] = el.value.trim(); });
+    const body = {
+      status: $("#ip-status", m.body).value,
+      hostname: $("#ip-hostname", m.body).value.trim() || null,
+      description: $("#ip-desc", m.body).value.trim() || null,
+      fields,
+    };
+    try {
+      await api(`/api/subnets/${_gridPage.subnetId}/ips/${c.ip}`, { method: "PATCH", body });
+      toast("已保存", "success");
+      closeModal();
+      _gridPage.reload();
+    } catch (e) { /* toast 已弹 */ }
+  };
+}
+
+/* 设备时间线：上线 / 离线 / MAC 变更历史（新事件在前） */
+async function loadTimeline(container, ip) {
+  if (!container) return;
+  try {
+    const r = await api(`/api/timeline?ip=${encodeURIComponent(ip)}&limit=30`);
+    const items = r.items || [];
+    if (!items.length) {
+      container.innerHTML = `<span class="tl-empty">暂无历史事件（采集发现状态变化后开始记录）</span>`;
+      return;
+    }
+    const ICON = { online: "↑", offline: "↓", mac_change: "⇄" };
+    container.innerHTML = items.map(e => `
+      <div class="tl-item tl-${e.event}">
+        <span class="tl-time mono">${fmtDT(e.occurred_at)}</span>
+        <span class="tl-ev">${ICON[e.event] || "•"} ${esc(e.event_cn)}</span>
+        <span class="tl-mac mono">${e.event === "mac_change" && e.old_mac ? fmtMac(e.old_mac) + " → " : ""}${fmtMac(e.mac || "")}</span>
+        ${e.vendor ? `<span class="tl-vendor">${e.event === "mac_change" && e.old_vendor && e.old_vendor !== e.vendor ? esc(e.old_vendor) + " → " + esc(e.vendor) : esc(e.vendor)}</span>` : ""}
+        ${e.switch_name ? `<span class="tl-sw">${esc(e.switch_name)}</span>` : ""}
+      </div>`).join("");
+  } catch (e) {
+    container.innerHTML = `<span class="tl-empty">时间线加载失败</span>`;
+  }
+}
+
+/* ============================================================
+ * 视图：交换机管理
+ * ============================================================ */
+const VENDOR_TEXT = { huawei: "华为", h3c: "H3C", cisco: "思科" };
+
+async function viewSwitches() {
+  const page = buildShell("switches");
+  page.innerHTML = pageHead("交换机管理", "通过 SSH 执行 display arp / show ip arp 采集 MAC 与 VLAN",
+    `<button class="btn btn-ghost" id="btn-collect-all">⟳ 全部采集</button>
+     <button class="btn btn-primary" id="btn-add-sw">＋ 添加交换机</button>`)
+    + `<div class="card"></div>`;
+  let _swList = [];
+  $("#btn-add-sw").onclick = () => openSwitchModal(null, loadList);
+  $("#btn-collect-all").onclick = async () => {
+    const btn = $("#btn-collect-all");
+    btn.disabled = true; btn.textContent = "批量采集中…";
+    let createdTotal = 0;
+    for (const sw of _swList) {
+      if (!sw.enabled) continue;
+      try {
+        const r = await api(`/api/switches/${sw.id}/collect`, { method: "POST", silent: true });
+        if (r && r.created_subnets) createdTotal += r.created_subnets;
+      } catch (e) { /* 单台失败继续 */ }
+    }
+    btn.disabled = false; btn.textContent = "⟳ 全部采集";
+    toast("批量采集完成" + (createdTotal ? `，已自动创建 ${createdTotal} 个子网` : ""), "success");
+    loadList();
+  };
+  await loadList();
+
+  async function loadList() {
+    let list;
+    try { list = (await api("/api/switches")).items || []; }
+    catch (e) { return; }
+    _swList = list;
+    const rows = list.map(x => `
+      <tr>
+        <td><b>${esc(x.name)}</b>${x.note ? `<div style="font-size:11.5px;color:var(--dim)">${esc(x.note)}</div>` : ""}</td>
+        <td class="mono">${esc(x.ip)}:${x.port}</td>
+        <td><span class="badge neu">${VENDOR_TEXT[x.vendor] || esc(x.vendor)}</span></td>
+        <td>${esc(x.username || "—")}</td>
+        <td><span class="badge ${x.enabled ? "info" : "neu"}">${x.enabled ? "启用" : "停用"}</span></td>
+        <td>${x.last_collect_at ? `<span class="badge ${x.last_ok ? "ok" : "err"}">${x.last_ok ? "成功" : "失败"}</span> <span class="mono" style="font-size:11.5px;color:var(--dim)">${fmtDT(x.last_collect_at)}</span>` : '<span style="color:var(--dim)">从未采集</span>'}</td>
+        <td class="num" title="在线 / 总数（含离线历史）">${x.arp_online}/${x.arp_count}</td>
+        <td style="white-space:nowrap">
+          <button class="link-btn act-collect" data-id="${x.id}" data-name="${esc(x.name)}">采集</button>
+          <button class="link-btn act-ports" data-id="${x.id}" data-name="${esc(x.name)}">端口</button>
+          <button class="link-btn act-arp" data-id="${x.id}" data-name="${esc(x.name)}">ARP 表</button>
+          <button class="link-btn act-logs" data-id="${x.id}" data-name="${esc(x.name)}">日志</button>
+          <button class="link-btn act-edit" data-id="${x.id}">编辑</button>
+          <button class="link-btn danger act-del" data-id="${x.id}" data-name="${esc(x.name)}">删除</button>
+        </td>
+      </tr>`).join("") || `<tr><td colspan="8">
+        <div class="empty"><div class="empty-icon">▦</div><p>还没有交换机，点击「添加交换机」接入网内设备<br>支持华为 / H3C / 思科，需开启 SSH 管理账号</p>
+        <button class="btn btn-primary" onclick="document.getElementById('btn-add-sw').click()">＋ 添加交换机</button></div></td></tr>`;
+
+    page.querySelector(".card").innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr><th>名称</th><th>管理地址</th><th>厂商</th><th>SSH 用户</th><th>状态</th><th>最近采集</th><th>ARP 条目</th><th style="width:230px">操作</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+
+    $$(".act-collect", page).forEach(b => b.onclick = async () => {
+      b.disabled = true; b.textContent = "采集中…";
+      try {
+        const r = await api(`/api/switches/${b.dataset.id}/collect`, { method: "POST" });
+        toast(`「${b.dataset.name}」采集成功：${r.count} 条 ARP（${r.duration_ms}ms）`
+          + (r.created_subnets ? `，已自动创建 ${r.created_subnets} 个子网` : ""), "success");
+      } catch (e) { /* toast 已弹 */ }
+      loadList();
+    });
+    $$(".act-arp", page).forEach(b => b.onclick = () => openArpModal({ id: b.dataset.id, name: b.dataset.name }));
+    $$(".act-ports", page).forEach(b => b.onclick = () => openPortsModal({ id: b.dataset.id, name: b.dataset.name }));
+    $$(".act-logs", page).forEach(b => b.onclick = () => openLogsModal({ id: b.dataset.id, name: b.dataset.name }));
+    $$(".act-edit", page).forEach(b => b.onclick = () => {
+      openSwitchModal(list.find(x => x.id == b.dataset.id), loadList);
+    });
+    $$(".act-del", page).forEach(b => b.onclick = async () => {
+      if (await confirmDialog(`确定删除交换机「${b.dataset.name}」？其 ARP 数据与日志将一并删除。`)) {
+        await api(`/api/switches/${b.dataset.id}`, { method: "DELETE" });
+        toast("交换机已删除", "success");
+        loadList();
+      }
+    });
+  }
+}
+
+function openSwitchModal(item, onSaved) {
+  const isEdit = !!item;
+  const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+  const test = h(`<button class="btn btn-ghost">测试连接</button>`);
+  const ok = h(`<button class="btn btn-primary">${isEdit ? "保存" : "添加"}</button>`);
+  const m = openModal({
+    title: isEdit ? "编辑交换机" : "添加交换机",
+    body: `
+      <div class="field"><label>名称 *</label><input class="input" id="sw-name" value="${esc(item ? item.name : "")}" placeholder="如 SW-Core-01"></div>
+      <div style="display:grid;grid-template-columns:1fr 110px;gap:12px">
+        <div class="field"><label>管理 IP *</label><input class="input mono" id="sw-ip" value="${esc(item ? item.ip : "")}" placeholder="192.168.0.1"></div>
+        <div class="field"><label>SSH 端口</label><input class="input num" id="sw-port" value="${item ? item.port : 22}"></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div class="field"><label>厂商</label><select class="input" id="sw-vendor">
+          <option value="huawei">华为（display arp）</option>
+          <option value="h3c">H3C（display arp）</option>
+          <option value="cisco">思科（show ip arp）</option>
+        </select></div>
+        <div class="field"><label>SSH 用户名 *</label><input class="input" id="sw-user" value="${esc(item ? item.username : "")}" placeholder="SSH 登录账号"></div>
+      </div>
+      <div class="field"><label>SSH 密码 ${isEdit ? "（留空表示不修改）" : "*"}</label><input class="input" id="sw-pass" type="password" placeholder="SSH 登录密码"></div>
+      <div class="field"><label>备注</label><input class="input" id="sw-note" value="${esc(item ? item.note || "" : "")}" placeholder="位置、用途等"></div>`,
+    footer: [cancel, test, ok],
+  });
+  if (item) $("#sw-vendor", m.body).value = item.vendor;
+  const collectForm = () => ({
+    name: $("#sw-name", m.body).value.trim(),
+    ip: $("#sw-ip", m.body).value.trim(),
+    port: parseInt($("#sw-port", m.body).value, 10) || 22,
+    vendor: $("#sw-vendor", m.body).value,
+    username: $("#sw-user", m.body).value.trim(),
+    password: $("#sw-pass", m.body).value,
+    note: $("#sw-note", m.body).value.trim() || null,
+  });
+  cancel.onclick = closeModal;
+  test.onclick = async () => {
+    const b = collectForm();
+    if (!b.ip || !b.username || !b.password) { toast("请先填写 IP、用户名和密码", "error"); return; }
+    test.disabled = true; test.textContent = "测试中…";
+    try {
+      await api("/api/switches/test", { method: "POST", body: b });
+      toast("SSH 连接成功", "success");
+    } catch (e) { /* toast 已弹 */ }
+    test.disabled = false; test.textContent = "测试连接";
+  };
+  ok.onclick = async () => {
+    const b = collectForm();
+    if (!b.name || !b.ip || !b.username) { toast("请填写名称、管理 IP 和 SSH 用户名", "error"); return; }
+    if (!isEdit && !b.password) { toast("请填写 SSH 密码", "error"); return; }
+    const body = Object.assign({ enabled: true }, b);
+    try {
+      if (isEdit) await api(`/api/switches/${item.id}`, { method: "PUT", body });
+      else await api("/api/switches", { method: "POST", body });
+      toast(isEdit ? "已保存" : "交换机已添加，可点击「采集」获取 ARP 表", "success");
+      closeModal();
+      onSaved && onSaved();
+    } catch (e) { /* toast 已弹 */ }
+  };
+}
+
+/* 端口视图 + 接线表:端口 up/down、MAC 明细(IP/厂商/在线)、LLDP 邻居 */
+async function openPortsModal(sw) {
+  const m = openModal({
+    title: `端口视图 · ${sw.name}`,
+    wide: true,
+    body: `<div id="ports-body">加载中…</div>`,
+  });
+  try {
+    const r = await api(`/api/switches/${sw.id}/ports`);
+    const t = r.totals || {};
+    const rows = (r.ports || []).map(p => `
+      <tr class="${p.link === "down" ? "tr-muted" : ""}">
+        <td class="mono"><b>${esc(p.ifname)}</b></td>
+        <td>${p.link === "up" ? '<span class="badge ok">up</span>' : '<span class="badge neu">down</span>'}</td>
+        <td class="num">${p.pvid || "—"}</td>
+        <td>
+          ${p.lldp.length ? p.lldp.map(l =>
+            `<div class="port-lldp">⇄ ${esc(l.name)}${l.port ? ` <span class="mono" style="color:var(--dim)">${esc(l.port)}</span>` : ""}</div>`).join("") : ""}
+          ${p.macs.length ? p.macs.slice(0, 6).map(x => `
+            <div class="port-mac">
+              ${(x.ips || []).length
+                ? x.ips.map(i => `<a class="mono port-ip" href="javascript:void(0)" data-ip="${esc(i.ip)}">${esc(i.ip)}</a>`).join(" ")
+                : `<span class="mono">${fmtMac(x.mac)}</span>`}
+              ${x.vendor ? `<span class="port-vendor">${esc(x.vendor)}</span>` : ""}
+            </div>`).join("") + (p.macs.length > 6 ? `<div style="font-size:11.5px;color:var(--dim)">… 共 ${p.macs.length} 个 MAC</div>` : "")
+            : `<span style="color:var(--dim)">—</span>`}
+        </td>
+        <td class="num">${p.macs.length || ""}</td>
+        <td class="port-note-cell" style="cursor:pointer;min-width:110px" data-ifname="${esc(p.ifname)}" data-cur="${esc(p.remark || "")}"
+            title="点击编辑端口用途备注">${p.remark
+          ? esc(p.remark)
+          : `<span style="color:var(--dim)">＋ 备注</span>`}</td>
+      </tr>`).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--dim);padding:24px">
+        暂无端口数据(采集时自动获取 display interface brief / mac-address / lldp)</td></tr>`;
+    $("#ports-body", m.body).innerHTML = `
+      <div class="port-stats">
+        <span>端口 <b class="num">${t.ports || 0}</b></span>
+        <span>up <b class="num" style="color:var(--green)">${t.up || 0}</b></span>
+        <span>MAC <b class="num">${t.macs || 0}</b></span>
+        <span>LLDP 邻居 <b class="num">${t.lldp || 0}</b></span>
+        <span class="port-hint">接线表:端口 → 终端 MAC(IP · 厂商) / LLDP 邻居;点「备注」列标注端口用途</span>
+      </div>
+      <div class="table-wrap"><table class="table">
+        <thead><tr><th>接口</th><th>状态</th><th>PVID</th><th>连接明细</th><th style="width:64px">MAC 数</th><th>用途备注</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+    /* 端口备注:点击 → 行内编辑(回车保存 / Esc 取消 / 失焦保存);
+       备注独立存放,采集覆盖端口表不影响 */
+    $$(".port-note-cell", m.body).forEach(td => td.onclick = () => {
+      if (td.querySelector("input")) return;
+      const ifname = td.dataset.ifname;
+      const cur = td.dataset.cur || "";
+      const restore = v => {
+        td.innerHTML = v ? esc(v) : `<span style="color:var(--dim)">＋ 备注</span>`;
+        td.dataset.cur = v;
+      };
+      td.innerHTML = `<input class="input" value="${esc(cur)}"
+        style="width:100%;padding:3px 8px;font-size:12.5px">`;
+      const input = td.querySelector("input");
+      input.focus();
+      input.select();
+      let done = false;
+      const commit = async save => {
+        if (done) return;
+        done = true;
+        const val = save ? input.value.trim() : null;
+        if (val === null || val === cur) { restore(cur); return; }
+        try {
+          const rr = await api(`/api/switches/${sw.id}/ports/note`, {
+            method: "PUT", body: { ifname, remark: val } });
+          restore(rr.remark);
+          toast("备注已保存", "success");
+        } catch (e) { restore(cur); }
+      };
+      input.addEventListener("keydown", e => {
+        if (e.key === "Enter") commit(true);
+        else if (e.key === "Escape") commit(false);
+        e.stopPropagation();
+      });
+      input.addEventListener("blur", () => commit(true));
+    });
+    /* 端口里的 IP 点击 → 跳到所属子网网格并高亮(通过全局搜索接口找子网) */
+    $$(".port-ip", m.body).forEach(a => a.onclick = async e => {
+      e.preventDefault();
+      const ip = a.dataset.ip;
+      try {
+        const s = await api("/api/search?q=" + encodeURIComponent(ip));
+        const hit = (s.items || []).find(i => i.ip === ip);
+        if (hit && hit.subnet) {
+          _pendingHighlight = ip;
+          closeModal();
+          location.hash = "#/app/subnet/" + hit.subnet.id;
+        } else { toast("该 IP 不在任何已登记子网内", "error"); }
+      } catch (err) { /* toast 已弹 */ }
+    });
+  } catch (e) {
+    const body = $("#ports-body", m.body);
+    if (body) body.textContent = "加载失败：" + (e.message || e);
+  }
+}
+
+/* CSV 批量导入 IP 登记信息(兼容本系统导出的 CSV 格式) */
+function openImportModal(reload) {
+  const fileInput = h(`<input type="file" accept=".csv,text/csv" style="display:none">`);
+  document.body.appendChild(fileInput);
+  fileInput.onchange = () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    runImport(f);
+  };
+
+  const cancel = h(`<button class="btn btn-ghost">关闭</button>`);
+  const pick = h(`<button class="btn btn-primary">选择 CSV 文件</button>`);
+  const m = openModal({
+    title: "批量导入 IP 登记",
+    wide: true,
+    body: `
+      <div class="imp-help">
+        CSV 第一行为表头,需含 <b>IP</b> 列;可选列:<b>状态</b>(已登记/已保留)、<b>主机名</b>、<b>描述</b>
+        以及字段管理中启用的字段列(房间号 / 使用人 等)。<br>
+        · 兼容本系统「导出 CSV」的文件,无关列自动忽略<br>
+        · IP 必须落在已登记的子网内,不在任何子网的行会失败并列出原因<br>
+        · 留空的单元格不会覆盖已有登记值;重复 IP 以最后一次为准
+      </div>
+      <div id="imp-result"></div>`,
+    footer: [cancel, pick],
+  });
+  pick.onclick = () => fileInput.click();
+  cancel.onclick = () => { closeModal(); fileInput.remove(); };
+
+  async function runImport(f) {
+    const box = $("#imp-result", m.body);
+    box.innerHTML = `<div class="muted" style="padding:10px 0">正在导入 ${esc(f.name)} …</div>`;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    try {
+      const res = await fetch("/api/subnets/import", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + store.token },
+        body: fd,
+      });
+      const r = await res.json();
+      if (!res.ok) { toast(r.detail || "导入失败", "error"); return; }
+      const failed = r.failed || [];
+      box.innerHTML = `
+        <div class="imp-ok">导入完成:成功 <b class="num">${r.ok}</b> 条,跳过 ${r.skipped} 条,失败 ${failed.length} 条</div>
+        ${failed.length ? `<div class="imp-fail"><b>失败明细:</b>${failed.map(x =>
+          `<div>第 ${x.line} 行 · ${esc(x.ip || "—")} — ${esc(x.reason)}</div>`).join("")}</div>` : ""}
+        ${r.ok ? `<div class="muted" style="margin-top:8px;font-size:12.5px">页面即将刷新…</div>` : ""}`;
+      if (r.ok) { reload && reload(); }
+    } catch (e) {
+      box.innerHTML = `<div class="imp-fail">导入失败:${esc(e.message || e)}</div>`;
+    }
+  }
+}
+
+async function openArpModal(sw) {
+  let page = 1, keyword = "";
+  const m = openModal({
+    title: `ARP 表 · ${sw.name}`,
+    wide: true,
+    body: `<div class="arp-toolbar">
+        <input class="input mono" id="arp-kw" placeholder="搜索 IP 或 MAC…">
+        <button class="btn btn-ghost" id="arp-refresh">刷新</button>
+      </div><div id="arp-list">加载中…</div>`,
+  });
+  const kwEl = $("#arp-kw", m.body);
+  kwEl.addEventListener("input", debounce(e => { keyword = e.target.value.trim(); page = 1; load(); }, 250));
+  $("#arp-refresh", m.body).onclick = () => load();
+
+  async function load() {
+    try {
+      const r = await api(`/api/switches/${sw.id}/entries?page=${page}&keyword=${encodeURIComponent(keyword)}`);
+      const rows = r.items.map(x => `<tr class="${x.conflict ? "tr-conflict" : ""}">
+        <td class="mono">${x.conflict ? '<span class="conflict-flag" title="该 IP 在线 MAC 不止一个，疑似冲突">⚠</span> ' : ""}${esc(x.ip)}</td>
+        <td class="mono">${fmtMac(x.mac)}</td>
+        <td>${esc(x.vendor || "—")}</td>
+        <td>${esc(x.vlan || "—")}</td>
+        <td>${esc(x.interface || "—")}</td>
+        <td>${x.online ? '<span class="badge ok">在线</span>' : `<span class="badge err" title="最近在线 ${fmtDT(x.last_seen_at)}">离线</span>`}</td>
+        <td class="mono" style="font-size:12px" title="首次发现该地址的时间">${fmtDT(x.collected_at)}</td>
+        <td class="mono" style="font-size:12px">${x.online ? fmtDT(x.last_seen_at) : "—"}</td>
+      </tr>`).join("") || `<tr><td colspan="8" style="text-align:center;color:var(--dim);padding:24px">无记录（先执行一次采集）</td></tr>`;
+      $("#arp-list", m.body).innerHTML = `<div class="table-wrap"><table class="table">
+        <thead><tr><th>IP 地址</th><th>MAC 地址</th><th>厂商</th><th>VLAN</th><th>接口</th><th>状态</th><th>首次发现</th><th>最近采集</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+        <div class="pager">
+          <span>共 ${r.total} 条 · 第 ${r.page}/${r.pages || 1} 页</span>
+          <div class="pg-btns">
+            <button class="btn btn-ghost btn-sm" id="pg-prev" ${page <= 1 ? "disabled" : ""}>上一页</button>
+            <button class="btn btn-ghost btn-sm" id="pg-next" ${page >= (r.pages || 1) ? "disabled" : ""}>下一页</button>
+          </div>
+        </div>`;
+      const prev = $("#pg-prev", m.body), next = $("#pg-next", m.body);
+      if (prev) prev.onclick = () => { page--; load(); };
+      if (next) next.onclick = () => { page++; load(); };
+    } catch (e) { /* 已关闭或出错 */ }
+  }
+  load();
+}
+
+async function openLogsModal(sw) {
+  const m = openModal({
+    title: `采集日志 · ${sw.name}`,
+    wide: true,
+    body: `加载中…`,
+  });
+  try {
+    const data = await api(`/api/switches/${sw.id}/logs`);
+    const logs = data.items || [];
+    const rows = logs.map(l => `<tr>
+      <td class="mono" style="font-size:12px">${fmtDT(l.created_at)}</td>
+      <td><span class="badge ${l.ok ? "ok" : "err"}">${l.ok ? "成功" : "失败"}</span></td>
+      <td class="num">${l.entry_count}</td>
+      <td class="num">${l.duration_ms} ms</td>
+      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.message || "")}">${esc(l.message || "—")}</td>
+    </tr>`).join("") || `<tr><td colspan="5" style="text-align:center;color:var(--dim);padding:24px">暂无日志</td></tr>`;
+    m.body.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr><th>时间</th><th>结果</th><th>ARP 条目</th><th>耗时</th><th>信息</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  } catch (e) { m.body.innerHTML = `<div class="empty"><p>加载失败</p></div>`; }
+}
+
+/* ============================================================
+ * 视图：系统设置
+ * ============================================================ */
+async function viewSettings() {
+  const page = buildShell("settings");
+  page.innerHTML = `
+    ${pageHead("系统设置", "定时采集、字段、账号、存储与系统信息")}
+      <div class="card" style="margin-bottom:18px">
+        <h3>数据存储方案</h3>
+        <div id="store-info" class="muted-box">加载中…</div>
+      </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px" class="settings-grid">
+      <div class="card" style="margin-bottom:0">
+        <h3>定时采集</h3>
+        <div style="display:flex;gap:12px">
+          <div class="field" style="flex:1"><label>状态</label>
+            <select class="input" id="sch-enabled">
+              <option value="1">启用</option>
+              <option value="0">停用</option>
+            </select></div>
+          <div class="field" style="flex:1"><label>间隔（分钟）</label>
+            <input class="input num" id="sch-interval" value="30"></div>
+          <div class="field" style="flex:1"><label>启动采集</label>
+            <select class="input" id="sch-collect-start">
+              <option value="1">启用</option>
+              <option value="0">停用</option>
+            </select></div>
+        </div>
+        <div class="muted" style="font-size:12px;margin:6px 0 12px;line-height:1.6">启用后按间隔自动采集所有「启用」状态的交换机；采集效果与手动一致（保留历史、离线标红、自动建网段）。保存并启用后会立即执行一轮。「启动采集」开启时服务启动后立即执行一轮（定时采集启用时由其首轮承担，不重复执行）。</div>
+        <button class="btn btn-primary" id="sch-save" style="width:100%">保存定时采集设置</button>
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h3>字段管理</h3>
+        <div id="fields-box" class="muted-box">加载中…</div>
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <input class="input" id="nf-label" placeholder="新字段名称，如 资产编号">
+          <button class="btn btn-primary" id="nf-add">添加</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:8px">字段显示在网格 IP 登记弹窗、悬停详情与 CSV 导出中；停用/删除字段不影响已录入的数据。</div>
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h3>修改密码</h3>
+        <div class="field"><label>当前密码</label><input class="input" id="st-old" type="password"></div>
+        <div class="field"><label>新密码</label><input class="input" id="st-new" type="password" placeholder="至少 8 位，需包含字母和数字"></div>
+        <div class="field"><label>确认新密码</label><input class="input" id="st-new2" type="password"></div>
+        <button class="btn btn-primary" id="st-btn" style="width:100%">修改密码</button>
+      </div>
+      <div class="card" style="margin-bottom:0">
+        <h3>系统信息</h3>
+        <div id="sys-info" class="muted-box">加载中…</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h3>备份与恢复</h3>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+        <button class="btn btn-primary" id="bk-export">⬇ 导出备份文件</button>
+        <button class="btn btn-ghost" id="bk-restore-btn">⬆ 从备份文件恢复…</button>
+        <input type="file" id="bk-file" accept=".zip" style="display:none">
+        <div class="field" style="flex:1;min-width:150px"><label>自动备份</label>
+          <select class="input" id="bk-enabled">
+            <option value="1">启用</option>
+            <option value="0">停用</option>
+          </select></div>
+        <div class="field" style="width:130px"><label>间隔（小时）</label>
+          <input class="input num" id="bk-interval" value="24"></div>
+        <div class="field" style="width:130px"><label>保留份数</label>
+          <input class="input num" id="bk-keep" value="7"></div>
+        <button class="btn btn-primary" id="bk-save">保存自动备份设置</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin:8px 0 0;line-height:1.6">
+        备份包含 交换机 / 子网 / ARP 数据 / IP 登记 / 端口备注 / 账号 与加密密钥(zip 包)。
+        恢复会<b>覆盖当前全部数据</b>，覆盖前自动保存当前状态快照。自动备份保存到服务器 backend/backups/ 目录。
+        <span id="bk-last" style="color:var(--dim)"></span>
+      </div>
+      <div id="bk-list" style="margin-top:12px"></div>
+    </div>`;
+
+  $("#st-btn").onclick = async () => {
+    const old_password = $("#st-old").value, new_password = $("#st-new").value, c = $("#st-new2").value;
+    if (!old_password || !new_password) { toast("请填写完整", "error"); return; }
+    if (new_password !== c) { toast("两次输入的新密码不一致", "error"); return; }
+    if (old_password === new_password) { toast("新密码不能与当前密码相同", "error"); return; }
+    const btn = $("#st-btn");
+    btn.disabled = true; btn.textContent = "提交中…";
+    try {
+      await api("/api/auth/change-password", { method: "POST", body: { old_password, new_password } });
+      toast("密码修改成功", "success");
+      $("#st-old").value = $("#st-new").value = $("#st-new2").value = "";
+    } catch (e) { /* toast 已弹 */ }
+    btn.disabled = false; btn.textContent = "修改密码";
+  };
+
+  /* 定时采集 */
+  $("#sch-save").onclick = async () => {
+    const btn = $("#sch-save");
+    const body = {
+      enabled: $("#sch-enabled").value === "1",
+      interval_min: parseInt($("#sch-interval").value, 10) || 30,
+      collect_on_start: $("#sch-collect-start").value === "1",
+    };
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      await api("/api/setup/scheduler", { method: "POST", body });
+      toast(body.enabled ? `定时采集已启用：每 ${body.interval_min} 分钟一轮` : "定时采集已停用", "success");
+      toast(body.collect_on_start ? "服务启动后会立即采集一轮" : "服务启动时不再自动采集", body.collect_on_start ? "success" : "info");
+    } catch (e) { /* toast 已弹 */ }
+    btn.disabled = false; btn.textContent = "保存定时采集设置";
+  };
+
+  /* 字段管理 */
+  const loadFields = async () => {
+    let data;
+    try { data = await api("/api/fields"); }
+    catch (e) { $("#fields-box").innerHTML = `<div class="muted-box">加载失败</div>`; return; }
+    const items = data.items || [];
+    $("#fields-box").innerHTML = items.length ? `<div class="table-wrap"><table class="table">
+      <thead><tr><th>字段名</th><th>状态</th><th style="width:150px">操作</th></tr></thead>
+      <tbody>${items.map(f => `<tr>
+        <td><b>${esc(f.label)}</b> <span class="mono" style="font-size:11px;color:var(--dim)">${esc(f.key)}</span></td>
+        <td><span class="badge ${f.enabled ? "ok" : "neu"}">${f.enabled ? "启用" : "停用"}</span></td>
+        <td style="white-space:nowrap">
+          <button class="link-btn fld-edit" data-id="${f.id}">改名</button>
+          <button class="link-btn fld-toggle" data-id="${f.id}">${f.enabled ? "停用" : "启用"}</button>
+          <button class="link-btn danger fld-del" data-id="${f.id}" data-name="${esc(f.label)}">删除</button>
+        </td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="muted-box">暂无字段，请在下方添加</div>`;
+    $$(".fld-edit").forEach(b => b.onclick = async () => {
+      const f = items.find(x => x.id == b.dataset.id);
+      const label = await promptDialog(`将字段「${f.label}」改名为：`, f.label);
+      if (!label || !label.trim()) return;
+      try {
+        await api(`/api/fields/${f.id}`, { method: "PUT", body: { label: label.trim() } });
+        toast("字段已改名", "success");
+        loadFields();
+      } catch (e) { /* toast 已弹 */ }
+    });
+    $$(".fld-toggle").forEach(b => b.onclick = async () => {
+      const f = items.find(x => x.id == b.dataset.id);
+      try {
+        await api(`/api/fields/${f.id}`, { method: "PUT", body: { label: f.label, enabled: !f.enabled } });
+        loadFields();
+      } catch (e) { /* toast 已弹 */ }
+    });
+    $$(".fld-del").forEach(b => b.onclick = async () => {
+      if (await confirmDialog(`确定删除字段「${b.dataset.name}」？已录入的该字段数据将保留但不再显示。`, { danger: true })) {
+        try {
+          await api(`/api/fields/${b.dataset.id}`, { method: "DELETE" });
+          toast("字段已删除", "success");
+          loadFields();
+        } catch (e) { /* toast 已弹 */ }
+      }
+    });
+  };
+  $("#nf-add").onclick = async () => {
+    const label = $("#nf-label").value.trim();
+    if (!label) { toast("请填写字段名称", "error"); return; }
+    try {
+      await api("/api/fields", { method: "POST", body: { label } });
+      $("#nf-label").value = "";
+      toast("字段已添加", "success");
+      loadFields();
+    } catch (e) { /* toast 已弹 */ }
+  };
+  loadFields();
+
+  try {
+    const st = await api("/api/setup/status", { silent: true });
+    const isMy = st.running_storage === "mysql";
+    const storeHtml = st.fallback
+      ? `<div class="warn-box">已配置 MySQL 但连接失败，当前自动回退到本地 SQLite 运行<br><span style="font-size:12px">${esc(st.database_error || "")}</span></div>`
+      : (isMy
+          ? `当前使用 <b>MySQL</b> 存储 <span class="mono" style="font-size:12px">${esc(st.storage.host || "")}:${st.storage.port || 3306} / ${esc(st.storage.database || "")}</span>`
+          : `当前使用 <b>本地 SQLite</b> 存储（零配置，数据保存在服务器 data 目录）`);
+    const cur = st.running_storage === "mysql" ? "sqlite" : "mysql";
+    $("#store-info").innerHTML = `<div style="margin-bottom:12px">${storeHtml}</div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">切换存储方案会自动迁移当前管理员账号；子网、交换机等业务数据不会自动迁移。</div>
+      <button class="btn btn-ghost" id="store-switch">切换到${cur === "mysql" ? " MySQL" : " 本地 SQLite"}</button>`;
+    $("#store-switch").onclick = () => { location.hash = "#/storage"; };
+    const sch = st.scheduler || {};
+    $("#sch-enabled").value = sch.enabled ? "1" : "0";
+    $("#sch-interval").value = sch.interval_min || 30;
+    $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
+    const rows = [
+      ["系统名称", "Nebula IPAM"],
+      ["版本", "v1.12.1"],
+      ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
+      ["数据库", st.database_ready
+        ? '<span class="badge ok">已连接</span>'
+        : `<span class="badge err">未连接</span> <span style="font-size:12px;color:var(--dim)">${esc(st.database_error || "")}</span>`],
+      ["定时采集", `${sch.enabled ? `<span class="badge ok">每 ${sch.interval_min} 分钟</span>` : '<span class="badge neu">停用</span>'} ${sch.collect_on_start === false ? "" : '<span class="badge ok">启动即采集</span>'}`],
+      ["管理员账号", st.admin_exists ? "admin（已创建）" : "—"],
+    ];
+    $("#sys-info").innerHTML = rows.map(r =>
+      `<div class="arp-row" style="padding:7px 0;border-bottom:1px dashed var(--border)">
+        <span>${r[0]}</span><b>${r[1]}</b></div>`).join("");
+  } catch (e) {
+    $("#sys-info").innerHTML = `<div class="muted-box">获取失败</div>`;
+    $("#store-info").innerHTML = `<div class="muted-box">获取失败</div>`;
+  }
+
+  /* —— 备份与恢复 —— */
+  const loadBackup = async () => {
+    let cfg, list;
+    try { [cfg, list] = await Promise.all([
+      api("/api/backup/config", { silent: true }),
+      api("/api/backup/list", { silent: true })]); }
+    catch (e) { $("#bk-list").innerHTML = `<div class="muted-box">备份信息加载失败</div>`; return; }
+    $("#bk-enabled").value = cfg.enabled ? "1" : "0";
+    $("#bk-interval").value = cfg.interval_hours || 24;
+    $("#bk-keep").value = cfg.keep || 7;
+    $("#bk-last").textContent = cfg.last_run
+      ? `上次自动备份:${fmtDT(cfg.last_run)}` : "尚未执行过自动备份";
+    const rows = (list.items || []).map(f => `<tr>
+      <td class="mono" style="font-size:12px">${esc(f.name)}</td>
+      <td>${f.kind === "auto" ? '<span class="badge ok">自动</span>'
+          : f.kind === "pre-restore" ? '<span class="badge warn">恢复前快照</span>'
+          : '<span class="badge neu">手动</span>'}</td>
+      <td class="num">${(f.size / 1024).toFixed(0)} KB</td>
+      <td style="color:var(--muted);font-size:12px">${fmtDT(f.created_at)}</td>
+      <td style="white-space:nowrap">
+        <button class="link-btn bk-dl" data-name="${esc(f.name)}">下载</button>
+        <button class="link-btn danger bk-rst" data-name="${esc(f.name)}">恢复</button>
+        <button class="link-btn danger bk-del" data-name="${esc(f.name)}">删除</button>
+      </td></tr>`).join("");
+    $("#bk-list").innerHTML = (list.items || []).length
+      ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>文件</th><th>类型</th><th style="width:80px">大小</th><th>时间</th><th style="width:130px">操作</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>`
+      : `<div class="muted-box" style="margin-top:4px">暂无备份文件;点上方「导出备份文件」或启用自动备份</div>`;
+    const dlUrl = name => `/api/backup/download/${encodeURIComponent(name)}`;
+    $$(".bk-dl").forEach(b => b.onclick = () => { window.open(dlUrl(b.dataset.name), "_blank"); });
+    $$(".bk-del").forEach(b => b.onclick = async () => {
+      if (await confirmDialog(`确定删除备份 ${b.dataset.name}?`, { danger: true })) {
+        try { await api(`/api/backup/${encodeURIComponent(b.dataset.name)}`, { method: "DELETE" }); loadBackup(); }
+        catch (e) { /* toast 已弹 */ }
+      }
+    });
+    $$(".bk-rst").forEach(b => b.onclick = () => restoreFromFile(dlUrl(b.dataset.name)));
+  };
+  const doRestore = async (name, blob) => {
+    if (!(await confirmDialog(
+      `确定用备份 ${name || "(上传文件)"} 恢复系统?\n当前全部数据(交换机/子网/ARP/登记/备注/账号)将被覆盖,覆盖前会自动保存当前状态快照。`,
+      { danger: true, okText: "覆盖恢复" }))) return;
+    try {
+      const fd = new FormData();
+      fd.append("file", blob, name || "backup.zip");
+      const res = await fetch("/api/backup/restore", {
+        method: "POST", headers: { Authorization: "Bearer " + store.token }, body: fd });
+      const data = await res.json();
+      if (!res.ok) { toast(data.detail || "恢复失败", "error"); return; }
+      toast((data.message || "恢复完成") + ",即将刷新…", "success");
+      setTimeout(() => location.reload(), 1600);
+    } catch (e) { toast("恢复请求失败:" + e.message, "error"); }
+  };
+  const restoreFromFile = async url => {
+    try {
+      const res = await fetch(url, { headers: { Authorization: "Bearer " + store.token } });
+      if (!res.ok) { toast("备份文件读取失败", "error"); return; }
+      doRestore(url.split("/").pop(), await res.blob());
+    } catch (e) { toast("读取失败:" + e.message, "error"); }
+  };
+  $("#bk-export").onclick = async () => {
+    const btn = $("#bk-export");
+    btn.disabled = true; btn.textContent = "导出中…";
+    try {
+      const res = await fetch("/api/backup/export", { headers: { Authorization: "Bearer " + store.token } });
+      if (!res.ok) { const d = await res.json(); toast(d.detail || "导出失败", "error"); return; }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "ipam-backup-" + new Date().toISOString().slice(0, 10) + ".zip";
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast("备份已导出", "success");
+      loadBackup();
+    } catch (e) { toast("导出失败:" + e.message, "error"); }
+    btn.disabled = false; btn.textContent = "⬇ 导出备份文件";
+  };
+  $("#bk-restore-btn").onclick = () => $("#bk-file").click();
+  $("#bk-file").onchange = () => {
+    const f = $("#bk-file").files && $("#bk-file").files[0];
+    if (f) doRestore(f.name, f);
+    $("#bk-file").value = "";
+  };
+  $("#bk-save").onclick = async () => {
+    const btn = $("#bk-save");
+    const body = {
+      enabled: $("#bk-enabled").value === "1",
+      interval_hours: parseInt($("#bk-interval").value, 10) || 24,
+      keep: parseInt($("#bk-keep").value, 10) || 7,
+    };
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      await api("/api/backup/config", { method: "POST", body });
+      toast(body.enabled
+        ? `自动备份已启用:每 ${body.interval_hours} 小时一次,保留 ${body.keep} 份` : "自动备份已停用", "success");
+      loadBackup();
+    } catch (e) { /* toast 已弹 */ }
+    btn.disabled = false; btn.textContent = "保存自动备份设置";
+  };
+  loadBackup();
+}

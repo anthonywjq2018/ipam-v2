@@ -1,0 +1,20 @@
+# 本地敏感配置（数据库口令、加密密钥）
+backend/config.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 运行数据与备份(绝不入库)
+backend/data/
+backend/backups/
+*.db
+*.db.bak
+pre-switch-*.db
+
+# 日志与临时文件
+*.log
+tmp_*.py

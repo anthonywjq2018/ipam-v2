@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+"""生成《Nebula IPAM 系统操作手册》Word 文档(docs/操作手册.docx)。
+内容与 docs/操作手册.md 保持一致,面向日常使用人员。"""
+from datetime import date
+
+from docx import Document
+from docx.enum.section import WD_SECTION
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Pt, RGBColor
+
+PRIMARY = RGBColor(0x0E, 0x74, 0x90)   # 青蓝主色
+BODY = RGBColor(0x1E, 0x29, 0x3B)
+MUTED = RGBColor(0x64, 0x74, 0x8B)
+
+doc = Document()
+
+# ---------- 全局默认字体 ----------
+style = doc.styles["Normal"]
+style.font.name = "Calibri"
+style.font.size = Pt(10.5)
+style.font.color.rgb = BODY
+style.element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+style.paragraph_format.line_spacing = 1.3
+style.paragraph_format.space_after = Pt(4)
+
+sec = doc.sections[0]
+sec.top_margin = Cm(2.2)
+sec.bottom_margin = Cm(2.0)
+sec.left_margin = Cm(2.4)
+sec.right_margin = Cm(2.0)
+
+
+def set_east(run, name="Microsoft YaHei"):
+    rPr = run.font.element.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.append(rFonts)
+    rFonts.set(qn("w:eastAsia"), name)
+
+
+def h1(text):
+    p = doc.add_heading(level=1)
+    r = p.add_run(text)
+    r.font.size = Pt(16)
+    r.font.bold = True
+    r.font.color.rgb = PRIMARY
+    r.font.name = "Calibri"
+    set_east(r)
+    p.paragraph_format.space_before = Pt(16)
+    p.paragraph_format.space_after = Pt(8)
+    return p
+
+
+def h2(text):
+    p = doc.add_heading(level=2)
+    r = p.add_run(text)
+    r.font.size = Pt(13)
+    r.font.bold = True
+    r.font.color.rgb = RGBColor(0x0F, 0x52, 0x6E)
+    r.font.name = "Calibri"
+    set_east(r)
+    p.paragraph_format.space_before = Pt(10)
+    p.paragraph_format.space_after = Pt(4)
+    return p
+
+
+def para(text, bold=False, indent=True, size=10.5, color=None):
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    if indent:
+        p.paragraph_format.first_line_indent = Pt(21)
+    r = p.add_run(text)
+    r.font.size = Pt(size)
+    r.font.bold = bold
+    r.font.color.rgb = color or BODY
+    set_east(r)
+    return p
+
+
+def bullet(text):
+    p = doc.add_paragraph(style="List Bullet")
+    r = p.add_run(text)
+    r.font.size = Pt(10.5)
+    r.font.color.rgb = BODY
+    set_east(r)
+    p.paragraph_format.space_after = Pt(2)
+    return p
+
+
+def shade(cell, hex_color):
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:fill"), hex_color)
+    tcPr.append(shd)
+
+
+def add_table(headers, rows, widths=None):
+    t = doc.add_table(rows=1, cols=len(headers))
+    t.style = "Table Grid"
+    t.alignment = WD_TABLE_ALIGNMENT.CENTER
+    hdr = t.rows[0].cells
+    for i, htxt in enumerate(headers):
+        hdr[i].text = ""
+        p = hdr[i].paragraphs[0]
+        r = p.add_run(htxt)
+        r.font.bold = True
+        r.font.size = Pt(10)
+        r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        set_east(r)
+        shade(hdr[i], "0E7490")
+    for row in rows:
+        cells = t.add_row().cells
+        for i, v in enumerate(row):
+            cells[i].text = ""
+            p = cells[i].paragraphs[0]
+            r = p.add_run(str(v))
+            r.font.size = Pt(9.5)
+            r.font.color.rgb = BODY
+            set_east(r)
+    if widths:
+        for i, w in enumerate(widths):
+            for row in t.rows:
+                row.cells[i].width = Cm(w)
+    doc.add_paragraph().paragraph_format.space_after = Pt(2)
+    return t
+
+
+def footer_page_number():
+    footer = doc.sections[0].footer
+    p = footer.paragraphs[0]
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = p.add_run()
+    r.font.size = Pt(9)
+    r.font.color.rgb = MUTED
+    fld1 = OxmlElement("w:fldChar"); fld1.set(qn("w:fldCharType"), "begin")
+    instr = OxmlElement("w:instrText"); instr.text = "PAGE"
+    fld2 = OxmlElement("w:fldChar"); fld2.set(qn("w:fldCharType"), "end")
+    r._r.append(fld1); r._r.append(instr); r._r.append(fld2)
+
+
+# ============================== 封面 ==============================
+for _ in range(6):
+    doc.add_paragraph()
+p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("Nebula IPAM")
+r.font.size = Pt(30); r.font.bold = True; r.font.color.rgb = PRIMARY
+set_east(r)
+p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("IP 地址管理系统 · 操作手册")
+r.font.size = Pt(20); r.font.bold = True; r.font.color.rgb = BODY
+set_east(r)
+p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("—— 交换机采集 · IP 资产管理 · 监控告警 · 巡检报告 ——")
+r.font.size = Pt(11); r.font.color.rgb = MUTED
+set_east(r)
+doc.add_paragraph(); doc.add_paragraph()
+for line in ("适用版本:v1.12.x", "访问地址:http://localhost:8765",
+             "管理员账号:admin(首次登录强制修改密码)",
+             "编制日期:%s" % date.today().strftime("%Y 年 %m 月")):
+    p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = p.add_run(line)
+    r.font.size = Pt(10.5); r.font.color.rgb = MUTED
+    set_east(r)
+doc.add_paragraph()
+p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+r = p.add_run("内部资料 · 请妥善保管")
+r.font.size = Pt(9); r.font.color.rgb = MUTED
+set_east(r)
+# 封面结束换页
+doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+
+# ============================== 目录 ==============================
+p = doc.add_paragraph()
+r = p.add_run("目  录")
+r.font.size = Pt(16); r.font.bold = True; r.font.color.rgb = PRIMARY
+p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+set_east(r)
+p = doc.add_paragraph()
+r = p.add_run("(在 Word 中全选目录区域后按 F9,或右键「更新域」可刷新页码)")
+r.font.size = Pt(9); r.font.italic = True; r.font.color.rgb = MUTED
+set_east(r)
+# TOC 域
+tp = doc.add_paragraph()
+run = tp.add_run()
+f1 = OxmlElement("w:fldChar"); f1.set(qn("w:fldCharType"), "begin")
+it = OxmlElement("w:instrText"); it.set(qn("xml:space"), "preserve")
+it.text = 'TOC \\o "1-2" \\h \\z \\u'
+f2 = OxmlElement("w:fldChar"); f2.set(qn("w:fldCharType"), "separate")
+t3 = OxmlElement("w:t"); t3.text = "目录生成后显示于此(右键→更新域)"
+f3 = OxmlElement("w:fldChar"); f3.set(qn("w:fldCharType"), "end")
+for el in (f1, it, f2, t3, f3):
+    run._r.append(el)
+doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+
+# ============================== 1 启动与停止 ==============================
+h1("一、启动与停止")
+add_table(["操作", "方法"], [
+    ["启动", "双击项目根目录 start.bat,提示「服务已启动」后窗口自动关闭"],
+    ["停止", "双击 stop.bat"],
+    ["换端口", "命令行运行 start.bat 9000(默认 8765)"],
+], widths=[3.5, 12.5])
+para("注意:不要通过直接关闭后台服务窗口的方式停止服务,请使用 stop.bat。"
+     "服务意外停止时,重新运行 start.bat 即可,数据不会丢失。")
+
+# ============================== 2 登录 ==============================
+h1("二、登录")
+bullet("浏览器打开系统地址,输入 admin 及密码登录。")
+bullet("连续输错密码 5 次,账号锁定 10 分钟。")
+bullet("修改密码:右上角头像 →「修改密码」(系统设置页也可操作)。")
+
+# ============================== 3 仪表盘 ==============================
+h1("三、仪表盘(首页总览)")
+para("打开系统默认进入仪表盘,自上而下依次为:")
+bullet("统计卡:子网数、交换机数、ARP 表项、IP 利用率。")
+bullet("改 IP 提醒:同一网卡在两次采集之间更换了 IP(疑似私改 IP)。"
+       "核实后点击「确认」消除该条;确认记录留档备查。")
+bullet("运行告警(左)与设备上下线通知(右)并排展示:")
+para("运行告警 = 需要处理的事项:IP 冲突(红色)、已登记设备离线(橙色)、"
+     "端口断开/恢复(24 小时内);显示绿色「一切正常」表示无事可处理;点击条目直达对应网格。",
+     indent=True)
+para("上下线通知 = 最近 7 天设备上下线动态流水,每页 10 条,可翻页浏览。",
+     indent=True)
+bullet("子网占用排行与最近采集记录。")
+
+# ============================== 4 交换机管理 ==============================
+h1("四、交换机管理")
+h2("4.1 添加交换机")
+para("「交换机管理」→「＋ 添加交换机」→ 填写名称、IP、端口(默认 22)、"
+     "厂商(华为 / H3C / 思科)、SSH 登录账号与密码 → 可先点「测试连接」→ 保存。"
+     "交换机口令加密存储,界面永不回显。")
+h2("4.2 采集")
+bullet("手动采集:列表行「采集」按钮,或顶部「全部采集」。")
+bullet("定时采集:系统设置 → 定时采集 → 启用并设置间隔(分钟)→ 保存;"
+       "启用后立即执行一轮,之后按间隔自动采集。")
+bullet("启动即采集:服务启动后自动补一轮(默认开启)。")
+bullet("采集只执行 display / show 级只读命令,不改动交换机任何配置。")
+bullet("采集日志:行内「日志」按钮查看历史(成功 / 失败 / 耗时)。")
+h2("4.3 端口视图与接线表")
+para("行内「端口」按钮:查看每个端口的 up/down 状态、PVID、终端 MAC"
+     "(对应 IP 与厂商)、LLDP 邻居。")
+para("端口备注:点击「用途备注」列直接输入文字,回车保存(如「301 室 AP」)。"
+     "备注独立保存,采集刷新不会丢失;端口断开告警会附带备注显示。")
+
+# ============================== 5 子网管理与网格 ==============================
+h1("五、子网管理与 IP 网格")
+bullet("子网一般由采集自动发现并创建(按 VLAN 命名),也可手动添加"
+       "(名称 + 网段 + 网关)。")
+bullet("点击任一子网进入 16×16 网格视图,每个格子代表一个 IP 地址:"
+       "绿色=在线占用,蓝色=已登记,黄色=已保留,红色=离线,灰色=空闲;"
+       "紫色框=网关;红色框加感叹号=IP 冲突。")
+bullet("悬停查看详情:MAC、厂商、VLAN、接口、来源交换机、首次发现 / 最近采集时间。")
+bullet("点击空白或已登记格子可填写登记信息(主机名、描述、房间号、使用人等),"
+       "保存即完成登记。")
+bullet("顶部下拉可按交换机 / VLAN 跳转到对应网段;搜索框支持临时过滤 IP。")
+bullet("「导出 CSV」导出该网段全量数据;「导入登记 CSV」批量登记"
+       "(留空的字段不会覆盖已有值)。")
+
+# ============================== 6 数据治理 ==============================
+h1("六、数据治理(提升登记率)")
+para("打开侧边栏「数据治理」页面:")
+bullet("顶部统计:设备总数、已登记数、登记率、离线超期数量;下方为各子网登记率进度条。")
+bullet("设备明细表:未登记设备排在最前。点击「主机名 / 使用人 / 处室单位」等单元格"
+       "直接输入内容,回车保存后自动标记为已登记——这是补录登记最快的方式。")
+bullet("筛选:按子网、登记状态、在线状态、关键词(IP / MAC / 主机名 / 使用人)。")
+bullet("「筛离线超期」:一键列出离线超过阈值(7~90 天可选)的僵尸地址。")
+bullet("「导出当前清单 CSV」:导出带 MAC / 厂商 / 交换机等线索的核对模板,"
+       "可分发给各处室线下填写后再录入。")
+
+# ============================== 7 巡检报告 ==============================
+h1("七、巡检报告")
+bullet("手动生成:右上角「⟳ 生成本周报告」,一键生成并自动打开查看。")
+bullet("自动生成:启用后按周期(默认 7 天)自动生成,保留最近 N 份。")
+bullet("报告内容:概览统计、本期新增设备、本期下线设备、离线超期、IP 冲突、"
+       "改 IP 记录、各网段健康(占用率 + 登记率)、采集成功率。")
+bullet("导出 HTML:下载独立报告文件,浏览器打开后按 Ctrl+P 可打印成 PDF 存档。")
+
+# ============================== 8 备份与恢复 ==============================
+h1("八、备份与恢复(系统设置页)")
+bullet("手动备份:「⬇ 导出备份文件」下载整库备份 zip"
+       "(含交换机、子网、ARP、登记、账号与加密密钥)。")
+bullet("恢复:「⬆ 从备份文件恢复…」选择 zip → 确认。覆盖前系统自动留存"
+       "当前状态快照,支持从快照再恢复回去;也可直接点击文件列表中的「恢复」。")
+bullet("自动备份:启用后按间隔自动备份到服务器 backend/backups/ 目录,保留最近 N 份。")
+para("重要:备份包内含加密密钥,请妥善保管,勿外传。", bold=True)
+
+# ============================== 9 切换数据库 ==============================
+h1("九、切换数据库(SQLite ↔ MySQL)")
+para("系统设置 → 数据存储方案 →「切换到 MySQL」:")
+add_table(["步骤", "说明"], [
+    ["1. 填写连接信息", "MySQL 地址 / 端口 / 账号 / 密码 / 库名(默认 ipam,可自动创建)"],
+    ["2. 测试连接", "点击「测试连接」确认可达与权限"],
+    ["3. 勾选数据迁移", "勾选「同时迁移当前 SQLite 的全部业务数据」(默认勾选,推荐)"],
+    ["4. 保存切换", "自动建库建表 + 全量复制 + 校验(秒级);失败自动留在 SQLite"],
+], widths=[4.5, 11.5])
+para("说明:MySQL 不可用时系统自动回退 SQLite 保证可用;"
+     "切换回 SQLite 时数据回到切换前的状态。")
+
+# ============================== 10 FAQ ==============================
+h1("十、常见问题(FAQ)")
+add_table(["现象", "处理方法"], [
+    ["打不开页面", "运行 start.bat;确认端口未被占用(可用 start.bat 9000 换端口)"],
+    ["登录失效被弹回登录页", "服务重启过,重新登录即可"],
+    ["采集失败", "交换机行「日志」查看原因(网络不通 / 账号密码错 / SSH 被禁);先「测试连接」"],
+    ["网格里地址一直显示离线", "设备确实下线;悬停查看「最近在线」时间,长期不恢复可按僵尸地址处理"],
+    ["数据误删或损坏", "系统设置 → 备份与恢复 → 从最近的 auto-* 备份恢复"],
+    ["图例显示与实际不符", "点击网格页「⟳ 刷新」重新拉取数据"],
+], widths=[5.0, 11.0])
+
+# ============================== 11 日常建议 ==============================
+h1("十一、日常使用建议")
+add_table(["频率", "事项"], [
+    ["每天", "扫一眼仪表盘告警区(绿色即可放心);处理改 IP 提醒"],
+    ["每周", "查看一份巡检报告;在数据治理页补录登记(目标登记率 ≥ 80%)"],
+    ["每月", "核对离线超期清单并回收地址;导出一份备份保存到其他位置"],
+    ["新设备 / 交接", "网格页点击格子登记 → 数据治理页核对 → 自动纳入下周报告"],
+], widths=[3.5, 12.5])
+
+footer_page_number()
+
+out = r"D:\工作区\ipam\docs\操作手册.docx"
+doc.save(out)
+print("saved:", out)
