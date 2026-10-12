@@ -217,6 +217,7 @@ async function routeApp(hash) {
   if (hash === "#/app/subnets") return viewSubnets();
   if (hash === "#/app/switches") return viewSwitches();
   if (hash === "#/app/governance") return viewGovernance();
+  if (hash === "#/app/hosts") return viewHosts();
   if (hash === "#/app/reports") return viewReports();
   if (hash === "#/app/settings") return viewSettings();
   if ((match = hash.match(/^#\/app\/subnet\/(\d+)(?:\?(.*))?$/)))
@@ -416,6 +417,7 @@ function buildShell(active) {
     { id: "switches", href: "#/app/switches", label: "交换机管理", icon: ICONS.switch },
     { id: "subnets", href: "#/app/subnets", label: "子网管理", icon: ICONS.grid },
     { id: "governance", href: "#/app/governance", label: "数据治理", icon: ICONS.doc },
+    { id: "hosts", href: "#/app/hosts", label: "主机监控", icon: ICONS.wifi },
     { id: "reports", href: "#/app/reports", label: "巡检报告", icon: ICONS.pulse },
     { id: "settings", href: "#/app/settings", label: "系统设置", icon: ICONS.gear },
   ];
@@ -1059,6 +1061,175 @@ async function viewGovernance() {
 /* ============================================================
  * 视图:巡检报告(自动/手动生成 + 查看 + 导出 HTML)
  * ============================================================ */
+/* ============================================================
+ * 视图:主机监控(导入 IP/端口/名称,tcping 探活)
+ * ============================================================ */
+async function viewHosts() {
+  const page = buildShell("hosts");
+  page.innerHTML = pageHead("主机监控", "导入主机列表(IP / 端口 / 名称),通过 TCP 连接探测(tcping)监控在线状态",
+    `<button class="btn btn-ghost" id="mh-tpl">⬇ 模板</button>
+     <button class="btn btn-ghost" id="mh-imp-btn">⬆ 导入 CSV</button>
+     <input type="file" id="mh-file" accept=".csv,text/csv" style="display:none">
+     <button class="btn btn-primary" id="mh-check">⟳ 立即检测</button>`)
+    + `<div class="card" style="margin-bottom:18px;padding:12px 18px">
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+          <div class="field" style="min-width:130px"><label>定时检测</label>
+            <select class="input" id="mh-enabled">
+              <option value="1">启用</option><option value="0">停用</option>
+            </select></div>
+          <div class="field" style="width:140px"><label>间隔（分钟）</label>
+            <input class="input num" id="mh-interval" value="5"></div>
+          <button class="btn btn-primary" id="mh-save">保存</button>
+          <button class="btn btn-ghost" id="mh-add">＋ 添加主机</button>
+          <button class="btn btn-ghost" id="mh-clear" style="color:var(--red)">清空全部</button>
+          <span class="muted" id="mh-last" style="font-size:12px"></span>
+          <input class="input" id="mh-kw" placeholder="搜索 IP / 名称…" style="flex:1;min-width:150px;margin-left:auto">
+          <select class="input" id="mh-status" style="width:110px">
+            <option value="all">全部状态</option><option value="up">在线</option><option value="down">离线</option>
+          </select>
+        </div>
+        <div class="muted" id="mh-sum" style="font-size:12.5px;margin-top:8px"></div>
+      </div>
+      <div class="card"><div id="mh-list">加载中…</div>
+        <div class="pager" id="mh-pager"></div></div>`;
+
+  let pageNo = 1;
+  let curRows = [];
+
+  const load = async () => {
+    try {
+      const kw = $("#mh-kw").value.trim();
+      const data = await api(`/api/hosts?page=${pageNo}&size=20&status=${$("#mh-status").value}`
+        + (kw ? `&keyword=${encodeURIComponent(kw)}` : ""));
+      curRows = data.items || [];
+      const s = data.summary || {};
+      $("#mh-sum").textContent = `共 ${s.total} 台主机 · 在线 ${s.online}(绿) · 离线 ${s.offline}(红)`
+        + ` —— TCP 连接可达即在线;点名称可直接修改`;
+      const rows = curRows.map(x => `<tr class="${x.online ? "" : "tr-muted"}">
+        <td class="mono"><b>${esc(x.ip)}</b></td>
+        <td class="num">${x.port}</td>
+        <td class="mh-name" style="cursor:pointer" data-id="${x.id}" title="点击编辑名称">${esc(x.name || "＋")}</td>
+        <td>${x.online ? '<span class="badge ok">在线</span>'
+            : `<span class="badge err">离线${x.offline_hours != null
+                ? " " + (x.offline_hours >= 24 ? Math.round(x.offline_hours / 24) + "天" : Math.round(x.offline_hours) + "小时") : ""}</span>`}</td>
+        <td style="font-size:12px;color:var(--muted)">${fmtDT(x.last_check_at)}</td>
+        <td style="font-size:12px;color:var(--muted)">${fmtDT(x.last_seen_at)}</td>
+        <td style="white-space:nowrap">
+          <button class="link-btn mh-one" data-id="${x.id}">检测</button>
+          <button class="link-btn danger mh-del" data-id="${x.id}" data-ip="${esc(x.ip)}:${x.port}">删除</button>
+        </td></tr>`).join("") || `<tr><td colspan="7" style="text-align:center;color:var(--dim);padding:26px">
+          暂无主机;点右上「导入 CSV」批量添加,或「＋ 添加主机」逐台录入</td></tr>`;
+      $("#mh-list").innerHTML = `<div class="table-wrap"><table class="table">
+        <thead><tr><th>IP 地址</th><th style="width:70px">端口</th><th>名称</th><th>状态</th>
+        <th>最近检测</th><th>最近在线</th><th style="width:110px">操作</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+      $("#mh-pager").innerHTML = `<span>共 ${data.total} 台 · 第 ${data.page}/${data.pages || 1} 页</span>
+        <div class="pg-btns">
+          <button class="btn btn-ghost btn-sm" id="mh-prev" ${data.page <= 1 ? "disabled" : ""}>上一页</button>
+          <button class="btn btn-ghost btn-sm" id="mh-next" ${data.page >= (data.pages || 1) ? "disabled" : ""}>下一页</button>
+        </div>`;
+      $("#mh-prev").onclick = () => { pageNo--; load(); };
+      $("#mh-next").onclick = () => { pageNo++; load(); };
+      $$(".mh-del").forEach(b => b.onclick = async () => {
+        if (await confirmDialog(`确定删除主机 ${b.dataset.ip}?`, { danger: true })) {
+          try { await api(`/api/hosts/${b.dataset.id}`, { method: "DELETE" }); load(); } catch (e) {}
+        }
+      });
+      $$(".mh-one").forEach(b => b.onclick = async () => {
+        b.textContent = "检测中";
+        try { await api(`/api/hosts/check?ids=${b.dataset.id}`, { method: "POST" }); load(); } catch (e) {}
+      });
+      $$(".mh-name").forEach(td => td.onclick = async () => {
+        const row = curRows.find(x => x.id == td.dataset.id);
+        if (!row) return;
+        const val = await promptDialog(`主机 ${row.ip}:${row.port} 的名称:`, row.name || "");
+        if (val === null || val === row.name) return;
+        try {
+          await api(`/api/hosts/${row.id}`, { method: "PUT",
+            body: { ip: row.ip, port: row.port, name: val, enabled: true } });
+          toast("已保存", "success"); load();
+        } catch (e) {}
+      });
+    } catch (e) { $("#mh-list").innerHTML = `<div class="muted-box">加载失败</div>`; }
+  };
+
+  const loadCfg = async () => {
+    try {
+      const c = await api("/api/hosts/config", { silent: true });
+      $("#mh-enabled").value = c.enabled ? "1" : "0";
+      $("#mh-interval").value = c.interval_min || 5;
+      $("#mh-last").textContent = c.last_run ? `上次定时检测:${fmtDT(c.last_run)}` : "未执行过定时检测";
+    } catch (e) {}
+  };
+
+  $("#mh-save").onclick = async () => {
+    const body = { enabled: $("#mh-enabled").value === "1",
+                   interval_min: parseInt($("#mh-interval").value, 10) || 5 };
+    try {
+      await api("/api/hosts/config", { method: "POST", body });
+      toast(body.enabled ? `定时检测已启用:每 ${body.interval_min} 分钟一轮` : "定时检测已停用", "success");
+      loadCfg();
+    } catch (e) {}
+  };
+  $("#mh-check").onclick = async () => {
+    const btn = $("#mh-check");
+    btn.disabled = true; btn.textContent = "检测中…";
+    try {
+      const r = await api("/api/hosts/check", { method: "POST" });
+      toast(`检测完成:${r.checked} 台,在线 ${r.online} 台`, "success");
+      load(); loadCfg();
+    } catch (e) {}
+    btn.disabled = false; btn.textContent = "⟳ 立即检测";
+  };
+  $("#mh-tpl").onclick = () => window.open("/api/hosts/template", "_blank");
+  $("#mh-imp-btn").onclick = () => $("#mh-file").click();
+  $("#mh-file").onchange = async () => {
+    const f = $("#mh-file").files && $("#mh-file").files[0];
+    $("#mh-file").value = "";
+    if (!f) return;
+    try {
+      const fd = new FormData();
+      fd.append("file", f, f.name);
+      const res = await fetch("/api/hosts/import", {
+        method: "POST", headers: { Authorization: "Bearer " + store.token }, body: fd });
+      const r = await res.json();
+      if (!res.ok) { toast(r.detail || "导入失败", "error"); return; }
+      const fail = (r.failed || []);
+      const m = openModal({ title: "导入结果", wide: true,
+        body: `<div id="imp-result"><div class="imp-ok">新增 ${r.added} 台 · 更新 ${r.updated} 台${fail.length ? "" : " · 无失败行"}</div>
+          ${fail.length ? `<div class="imp-fail">失败 ${fail.length} 行:<br>${fail.map(x =>
+            `第 ${x.line} 行 ${esc(x.ip || "")} — ${esc(x.reason)}`).join("<br>")}</div>` : ""}</div>` });
+      const close = h(`<button class="btn btn-primary">关闭</button>`);
+      close.onclick = () => { m.close(); };
+      m.root.querySelector(".modal-foot").appendChild(close);
+      pageNo = 1; load();
+    } catch (e) { toast("导入请求失败:" + e.message, "error"); }
+  };
+  $("#mh-add").onclick = async () => {
+    const ip = await promptDialog("主机 IP 地址:");
+    if (!ip) return;
+    const port = await promptDialog("TCP 端口(1-65535):");
+    if (!port) return;
+    const name = await promptDialog("名称(可空):") || "";
+    try {
+      await api("/api/hosts", { method: "POST",
+        body: { ip: ip.trim(), port: parseInt(port, 10), name, enabled: true } });
+      toast("主机已添加,点「立即检测」探测状态", "success");
+      load();
+    } catch (e) {}
+  };
+  $("#mh-clear").onclick = async () => {
+    if (await confirmDialog("确定清空全部监控主机?该操作不可恢复。", { danger: true, okText: "清空" })) {
+      try { await api("/api/hosts/clear", { method: "POST" }); pageNo = 1; load(); } catch (e) {}
+    }
+  };
+  $("#mh-kw").addEventListener("input", debounce(() => { pageNo = 1; load(); }, 250));
+  $("#mh-status").onchange = () => { pageNo = 1; load(); };
+
+  await loadCfg();
+  await load();
+}
+
 async function viewReports() {
   const page = buildShell("reports");
   page.innerHTML = pageHead("巡检报告", "周期性运维快照:设备变化 / 安全事件 / 网段健康 / 采集状况",
@@ -2098,7 +2269,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.12.1"],
+      ["版本", "v1.13.0"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'

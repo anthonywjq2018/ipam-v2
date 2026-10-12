@@ -224,6 +224,25 @@ class InspectReport(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
 
 
+class MonHost(Base):
+    """tcping 监控主机（手动导入：IP / 端口 / 名称，TCP 连接探测在线状态）。
+    与交换机 ARP 采集互补，用于监控服务器/打印机等不经过采集交换机的设备。"""
+    __tablename__ = "mon_hosts"
+    __table_args__ = (UniqueConstraint("ip", "port", name="uq_monhost"),
+                      Index("ix_monhost_ip", "ip"))
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ip: Mapped[str] = mapped_column(String(64), nullable=False)
+    port: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    online: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime)  # 最近在线
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
 class SwitchPort(Base):
     """交换机物理端口状态（display interface brief，覆盖式更新）。"""
     __tablename__ = "switch_ports"

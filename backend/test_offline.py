@@ -838,6 +838,74 @@ def run():
         r = client.delete("/api/switches/%d" % swid, headers=H)
         check("delete switch with ports/macs/lldp", r.status_code == 200,
               r.text[:120])
+
+        # —— 主机监控(tcping):导入 / 检测 / 去重 / 配置 ——
+        import socket as _sock
+        import threading as _th
+
+        srv = _sock.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        live_port = srv.getsockname()[1]
+
+        def _acceptor():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    c.close()
+                except OSError:
+                    return
+        _th.Thread(target=_acceptor, daemon=True).start()
+
+        csv_hosts = ("IP,端口,名称\n"
+                     "127.0.0.1,%d,本机监听口(应在线)\n"
+                     "127.0.0.1,59999,本机关闭口(应离线)\n"
+                     "127.0.0.1,%d,重复行-更新名称\n"
+                     "999.9.9.9,80,坏IP\n"
+                     "127.0.0.1,abc,坏端口\n" % (live_port, live_port))
+        r = client.post("/api/hosts/import", headers=H,
+                        files={"file": ("hosts.csv", csv_hosts.encode("utf-8"),
+                                        "text/csv")})
+        im = r.json()
+        check("hosts import counts",
+              r.status_code == 200 and im["added"] == 2 and im["updated"] == 1
+              and len(im["failed"]) == 2, str(im))
+        r = client.get("/api/hosts/template", headers=H)
+        check("hosts template", r.status_code == 200 and "端口" in r.text)
+        r = client.post("/api/hosts/check", headers=H)
+        chk = r.json()
+        check("hosts tcping check runs", r.status_code == 200
+              and chk["checked"] == 2 and chk["online"] == 1, str(chk))
+        r = client.get("/api/hosts?status=up", headers=H)
+        up = r.json()
+        check("hosts online/offline verdict",
+              up["total"] == 1 and up["items"][0]["port"] == live_port
+              and up["items"][0]["online"] is True
+              and up["items"][0]["last_seen_at"], str(up.get("total")))
+        r = client.get("/api/hosts?status=down", headers=H)
+        down = r.json()
+        check("hosts down verdict",
+              down["total"] == 1 and down["items"][0]["port"] == 59999,
+              str(down.get("total")))
+        # 单条增删改
+        r = client.post("/api/hosts", headers=H,
+                        json={"ip": "127.0.0.1", "port": 55001, "name": "手动加"})
+        check("hosts add", r.status_code == 200)
+        r = client.post("/api/hosts", headers=H,
+                        json={"ip": "127.0.0.1", "port": 55001, "name": "dup"})
+        check("hosts add duplicate rejected", r.status_code == 400)
+        r = client.post("/api/hosts/config", headers=H,
+                        json={"enabled": True, "interval_min": 10})
+        check("hosts config save", r.status_code == 200
+              and load_config()["hosts_check"]["interval_min"] == 10)
+        r = client.post("/api/hosts/config", headers=H,
+                        json={"enabled": True, "interval_min": 9999})
+        check("hosts config validation", r.status_code == 422)
+        client.post("/api/hosts/config", headers=H,
+                    json={"enabled": False, "interval_min": 5})
+        r = client.post("/api/hosts/clear", headers=H)
+        check("hosts clear", r.status_code == 200 and r.json()["removed"] >= 3)
+        srv.close()
         with dbmod._state["session_factory"]() as sdb:
             from app.models import ArpEntry, LldpNeighbor, MacRow, SwitchPort
             left = (sdb.query(SwitchPort).count(), sdb.query(MacRow).count(),

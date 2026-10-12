@@ -16,6 +16,7 @@ from .routers import auth as auth_router
 from .routers import dashboard as dashboard_router
 from .routers import fields as fields_router
 from .routers import governance as governance_router
+from .routers import hosts as hosts_router
 from .routers import reports as reports_router
 from .routers import search as search_router
 from .routers import setup as setup_router
@@ -36,10 +37,12 @@ async def lifespan(_app: FastAPI):
     scheduler.run_startup_round()  # 启动采集：立即执行一轮（collect_on_start 控制）
     backup_mod.start()          # 自动备份线程（配置停用时空转）
     reports_router.start()      # 自动巡检报告线程（配置停用时空转）
+    hosts_router.start()        # 主机 tcping 定时检测线程（配置停用时空转）
     yield
     scheduler.stop()
     backup_mod.stop()
     reports_router.stop()
+    hosts_router.stop()
 
 
 app = FastAPI(title="Nebula IPAM", version="1.5.0", lifespan=lifespan,
@@ -88,6 +91,7 @@ app.include_router(subnets_router.router)
 app.include_router(dashboard_router.router)
 app.include_router(fields_router.router)
 app.include_router(governance_router.router)
+app.include_router(hosts_router.router)
 app.include_router(reports_router.router)
 app.include_router(timeline_router.router)
 app.include_router(search_router.router)
