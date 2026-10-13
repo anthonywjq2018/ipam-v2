@@ -86,3 +86,38 @@ def change_password(body: ChangePasswordBody,
     user.must_change_password = False
     db.commit()
     return {"ok": True, "message": "密码修改成功"}
+
+
+class SsoBody(BaseModel):
+    ticket: str
+
+
+@router.post("/sso")
+def sso_login(body: SsoBody, db: Session = Depends(get_db),
+              _=Depends(require_db)):
+    """统一门户 SSO:验共享 sso_secret 签名的短时票据,签发本系统 token。
+    用户名本地不存在时自动创建(随机密码,仅可通过 SSO 或管理员重置进入)。"""
+    import secrets as _secrets
+
+    import jwt as _jwt
+    secret = load_config().get("sso_secret") or ""
+    if not secret:
+        raise ApiError(400, "SSO_DISABLED", "未配置统一门户登录")
+    try:
+        payload = _jwt.decode(body.ticket, secret, algorithms=["HS256"])
+    except Exception:
+        raise ApiError(401, "BAD_TICKET", "SSO 票据无效或已过期,请从门户重新进入")
+    uname = str(payload.get("u") or "").strip()
+    if not uname:
+        raise ApiError(401, "BAD_TICKET", "SSO 票据缺少用户名")
+    user = db.query(User).filter(User.username == uname).first()
+    if user is None:
+        user = User(username=uname,
+                    password_hash=hash_password(_secrets.token_urlsafe(24)),
+                    must_change_password=False, display_name=uname)
+        db.add(user)
+        db.commit()
+    return {"token": create_token(user), "username": user.username,
+            "display_name": user.display_name,
+            "must_change_password": False,
+            "storage_chosen": bool(load_config().get("storage_chosen"))}

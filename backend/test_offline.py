@@ -751,6 +751,25 @@ def run():
               str(r.status_code))
         _auth._login_fails.clear()  # 解锁,避免影响后续用例
 
+        # —— 统一门户 SSO:票据换 token / 伪造票据拒绝 / 自动建用户 ——
+        import jwt as _jwt
+        _sso = load_config().get("sso_secret") or "test-sso-secret"
+        good = _jwt.encode({"u": "portal-user"}, _sso, algorithm="HS256")
+        r = client.post("/api/auth/sso", json={"ticket": good})
+        sso = r.json()
+        check("sso ticket -> token", r.status_code == 200 and sso["token"]
+              and sso["username"] == "portal-user"
+              and sso["must_change_password"] is False, str(r.status_code))
+        H2 = {"Authorization": "Bearer " + sso["token"]}
+        r = client.get("/api/auth/me", headers=H2)
+        check("sso token works on /me",
+              r.status_code == 200 and r.json()["username"] == "portal-user")
+        forged = _jwt.encode({"u": "evil"}, "wrong-secret", algorithm="HS256")
+        r = client.post("/api/auth/sso", json={"ticket": forged})
+        check("sso forged ticket rejected", r.status_code == 401)
+        r = client.post("/api/auth/sso", json={"ticket": "not-a-jwt"})
+        check("sso garbage ticket rejected", r.status_code == 401)
+
         # —— 巡检报告:生成 / 查看 / 导出 / 配置 ——
         r = client.post("/api/reports/generate?days=7", headers=H)
         gen = r.json()

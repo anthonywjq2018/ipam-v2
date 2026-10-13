@@ -192,6 +192,21 @@ async function route() {
   hideTooltip();
   const hash = location.hash || "#/";
 
+  /* 统一门户 SSO 入口:#/sso?ticket=xxx → 换本系统 token 后进入仪表盘 */
+  if (hash.startsWith("#/sso")) {
+    const m = hash.match(/ticket=([^&]+)/);
+    if (m) {
+      try {
+        const r = await api("/api/auth/sso", { method: "POST",
+          body: { ticket: decodeURIComponent(m[1]) }, silent: true });
+        store.token = r.token;
+        toast("已通过统一门户登录为 " + r.username, "success");
+      } catch (e) { /* toast 已弹,落到常规登录 */ }
+    }
+    location.hash = "#/app/dashboard";
+    return;
+  }
+
   if (hash === "#/storage") return viewStorage();
   if (hash === "#/login") return viewLogin();
   if (hash === "#/change-password") return viewChangePassword();
