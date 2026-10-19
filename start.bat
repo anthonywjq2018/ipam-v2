@@ -34,6 +34,33 @@ if errorlevel 1 (
     )
 )
 
+rem ---- 选择监听地址 ----
+:askhost
+echo.
+echo [信息] 本机网卡 IPv4 地址：
+echo   [0] 0.0.0.0   （监听全部网卡，默认）
+set /a IDX=0
+for /f "usebackq delims=" %%i in (`python -c "import socket;[print(i) for i in socket.gethostbyname_ex(socket.gethostname())[2]]"`) do (
+    set /a IDX+=1
+    set "IP_!IDX!=%%i"
+    echo   [!IDX!] %%i
+)
+set "HOSTCHOICE="
+set /p "HOSTCHOICE=请输入编号并回车（直接回车=0，监听全部）: "
+if not defined HOSTCHOICE set "HOSTCHOICE=0"
+echo(!HOSTCHOICE!|findstr /r "^[0-9][0-9]*$" >nul || goto badhost
+if !HOSTCHOICE! GTR !IDX! goto badhost
+set "BIND_HOST=0.0.0.0"
+if !HOSTCHOICE! GTR 0 set "BIND_HOST=!IP_%HOSTCHOICE%!"
+set "ACCESS_HOST=%BIND_HOST%"
+if "%BIND_HOST%"=="0.0.0.0" set "ACCESS_HOST=localhost"
+echo [信息] 监听地址：%BIND_HOST%  端口：%PORT%
+goto hostok
+:badhost
+echo [错误] 编号无效，请输入 0 到 !IDX! 之间的数字，按任意键重选
+pause >nul
+goto askhost
+:hostok
 set FOUND=
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr /c:":%PORT% " ^| findstr /c:"LISTENING"') do set FOUND=%%a
 
@@ -51,8 +78,9 @@ if defined FOUND (
     )
 )
 
-echo [信息] 正在启动 IPAM 服务，端口 %PORT% ...
+echo [信息] 正在启动 IPAM 服务，地址 %BIND_HOST% 端口 %PORT% ...
 set IPAM_PORT=%PORT%
+set "IPAM_HOST=%BIND_HOST%"
 powershell -NoProfile -Command "Start-Process -WindowStyle Hidden -FilePath python -ArgumentList 'run.py' -WorkingDirectory '%~dp0backend'"
 
 echo [信息] 等待服务就绪...
@@ -71,7 +99,7 @@ echo [警告] 服务启动较慢，请稍后手动访问 http://localhost:%PORT%
 goto :end
 
 :open
-echo [完成] 服务已启动：http://localhost:%PORT%
+echo [完成] 服务已启动：http://%ACCESS_HOST%:%PORT%
 echo        停止服务请运行 stop.bat
 
 :end
