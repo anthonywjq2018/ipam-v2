@@ -4,6 +4,7 @@ title IPAM 启动器
 rem ============================================
 rem  IPAM 地址管理系统 - 启动脚本
 rem  固定端口 8765，可用参数覆盖：start.bat 9000
+rem  离线环境：自带 wheels\ 依赖包目录时自动离线安装（无需网络）
 rem ============================================
 
 set PORT=8765
@@ -26,9 +27,15 @@ if errorlevel 1 (
 python -c "import fastapi, uvicorn" >nul 2>nul
 if errorlevel 1 (
     echo [信息] 首次运行，正在安装依赖，请稍候...
-    python -m pip install -r requirements.txt --quiet
+    if exist "%~dp0wheels\*.whl" (
+        echo [信息] 检测到离线依赖包目录 wheels\，使用离线安装（无需网络）
+        python -m pip install --no-index --find-links "%~dp0wheels" -r requirements.txt --quiet
+    ) else (
+        python -m pip install -r requirements.txt --quiet
+    )
     if errorlevel 1 (
-        echo [错误] 依赖安装失败，请检查网络后重试
+        echo [错误] 依赖安装失败：离线环境请确认项目自带 wheels\ 目录完整；
+        echo        有网络的环境会自动改为在线安装，可重试。
         pause
         exit /b 1
     )

@@ -102,6 +102,24 @@ python run.py            # 默认 0.0.0.0:8765，可用环境变量 IPAM_PORT �
 
 浏览器访问 `http://<服务器IP>:8765`。
 
+### 离线部署（目标机无外网）
+
+项目根目录 `wheels/` 内置全部依赖的预编译包（共 30+ 个 wheel，约 14MB），
+首次运行 `start.bat` 时**自动检测并离线安装，无需网络**：
+把整个项目文件夹（含 wheels/）拷贝到目标机，直接双击 `start.bat` 即可。
+
+在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整）：
+
+```bash
+python -m pip download -r backend/requirements.txt -d wheels \
+  --only-binary=:all: --python-version 3.15 --platform win_amd64 --implementation cp
+```
+
+> PyYAML 官方对新版 Python 的预编译包发布滞后（如 3.15），且目标机无 MSVC
+> 编译器时源码安装必失败；`tools/build_pure_pyyaml_wheel.py` 可从官方源码
+> 自制纯 Python 通用 wheel（py3-none-any，任意版本可装，netmiko 场景性能无感），
+> 生成的 wheel 放入 wheels/ 再执行上面的 pip download 即可。
+
 ### 首次使用流程
 
 1. **登录**：初始账号 `admin / Admin@123`
@@ -309,6 +327,17 @@ python test_ssh_compat.py   # SSH 老设备兼容性测试（本地模拟 ssh-rs
 
 ## 更新记录
 
+- **v1.14.0（2026-11-03，新功能·离线部署）**
+  - 内置离线依赖包：项目根目录 `wheels/`（30+ 个预编译 wheel，约 14MB，
+    含 cp315/Win64 二进制包），`start.bat` 首次运行自动检测并离线安装，
+    目标机**无需外网、无需 MSVC 编译器**——整包拷贝过去双击即用
+  - 自制 PyYAML 6.0.3 纯 Python 通用 wheel（py3-none-any）：官方对新版
+    Python 预编译包滞后且源码安装需编译器，纯 Python 版在 netmiko 场景
+    性能无感；制作脚本保留在 `tools/build_pure_pyyaml_wheel.py`
+  - 依赖精简：`uvicorn[standard]` → `uvicorn`（项目仅用基础 HTTP 服务，
+    standard 扩展的 watchfiles/websockets/pyyaml 等常在新版 Python 缺预编译包）；
+    SQLAlchemy 收紧到 `<2.1`（与实测版本线一致）；paramiko 仍锁 `<4`
+  - 离线依赖集已做断网闭环验证（--no-index 全量解析通过）
 - **v1.13.0（2026-10-12，新功能）**
   - 新增「主机监控」页面（侧边栏）：导入主机列表 CSV（IP, 端口, 名称;重复
     IP+端口 视为更新名称），通过 **tcping**（TCP 连接探测，3 秒超时，

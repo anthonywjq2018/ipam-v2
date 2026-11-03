@@ -1,6 +1,6 @@
 fastapi>=0.110,<1.0
-uvicorn[standard]>=0.29,<1.0
-sqlalchemy>=2.0,<3.0
+uvicorn>=0.29,<1.0  # 不用 [standard]:本项目仅需基础 HTTP 服务,standard 的 pyyaml/watchfiles 等在新版 Python 常无预编译包
+sqlalchemy>=2.0,<2.1  # 2.0 线为实测版本;若目标 Python 过新无 2.0 wheel 再放宽
 pymysql>=1.1,<2.0
 cryptography>=42.0
 PyJWT>=2.8,<3.0
