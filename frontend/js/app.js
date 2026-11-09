@@ -2284,7 +2284,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.0"],
+      ["版本", "v1.14.1"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'

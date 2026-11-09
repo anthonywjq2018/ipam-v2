@@ -104,21 +104,24 @@ python run.py            # 默认 0.0.0.0:8765，可用环境变量 IPAM_PORT �
 
 ### 离线部署（目标机无外网）
 
-项目根目录 `wheels/` 内置全部依赖的预编译包（共 30+ 个 wheel，约 14MB），
+项目根目录 `wheels/` 内置全部依赖的预编译包（36 个 wheel，约 14MB，
+按 **Python 3.10 / Win64** 准备——3.10 各 Windows 版本均可安装），
 首次运行 `start.bat` 时**自动检测并离线安装，无需网络**：
 把整个项目文件夹（含 wheels/）拷贝到目标机，直接双击 `start.bat` 即可。
+已在干净虚拟环境完成端到端验证：纯离线安装依赖 → 启动服务 → 页面/API 全部正常。
 
 在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整）：
 
 ```bash
 python -m pip download -r backend/requirements.txt -d wheels \
-  --only-binary=:all: --python-version 3.15 --platform win_amd64 --implementation cp
+  --only-binary=:all: --python-version 3.10 --platform win_amd64 --implementation cp
 ```
 
-> PyYAML 官方对新版 Python 的预编译包发布滞后（如 3.15），且目标机无 MSVC
-> 编译器时源码安装必失败；`tools/build_pure_pyyaml_wheel.py` 可从官方源码
-> 自制纯 Python 通用 wheel（py3-none-any，任意版本可装，netmiko 场景性能无感），
-> 生成的 wheel 放入 wheels/ 再执行上面的 pip download 即可。
+> 目标机 Python 与 wheels 版本不符时装不上（如 3.15 的机器用 3.10 的包）。
+> 若目标机只能装更新的 Python（如 3.15），注意 PyYAML 官方对其预编译包发布
+> 滞后且无 MSVC 时源码安装必失败——`tools/build_pure_pyyaml_wheel.py`
+> 可自制纯 Python 通用 wheel（py3-none-any，任意版本可装），放入 wheels/
+> 再执行上面的 pip download（加 `--find-links wheels`）即可。
 
 ### 首次使用流程
 
@@ -327,17 +330,22 @@ python test_ssh_compat.py   # SSH 老设备兼容性测试（本地模拟 ssh-rs
 
 ## 更新记录
 
+- **v1.14.1（2026-11-09，调整·离线依赖改按 Python 3.10）**
+  - `wheels/` 离线依赖包由 Python 3.15 改为 **3.10 / Win64**（36 个 wheel，
+    14MB）——部分 Windows 环境装不上 3.15，统一按兼容面最广的 3.10 准备；
+    PyYAML 3.10 有官方预编译包，不再需要自制 wheel
+  - 已在干净虚拟环境完成端到端实测：断网纯离线安装依赖 → 启动服务 →
+    页面 200 / API 正常
+  - 其他 Python 版本的依赖包重新生成方法见「离线部署」章节
 - **v1.14.0（2026-11-03，新功能·离线部署）**
-  - 内置离线依赖包：项目根目录 `wheels/`（30+ 个预编译 wheel，约 14MB，
-    含 cp315/Win64 二进制包），`start.bat` 首次运行自动检测并离线安装，
+  - 内置离线依赖包：项目根目录 `wheels/`（预编译 wheel，约 14MB），
+    `start.bat` 首次运行自动检测并离线安装，
     目标机**无需外网、无需 MSVC 编译器**——整包拷贝过去双击即用
-  - 自制 PyYAML 6.0.3 纯 Python 通用 wheel（py3-none-any）：官方对新版
-    Python 预编译包滞后且源码安装需编译器，纯 Python 版在 netmiko 场景
-    性能无感；制作脚本保留在 `tools/build_pure_pyyaml_wheel.py`
+  - `tools/build_pure_pyyaml_wheel.py`：PyYAML 纯 Python 通用 wheel 制作脚本
+    （官方对新版 Python 预编译包滞后且源码安装需编译器时使用）
   - 依赖精简：`uvicorn[standard]` → `uvicorn`（项目仅用基础 HTTP 服务，
     standard 扩展的 watchfiles/websockets/pyyaml 等常在新版 Python 缺预编译包）；
     SQLAlchemy 收紧到 `<2.1`（与实测版本线一致）；paramiko 仍锁 `<4`
-  - 离线依赖集已做断网闭环验证（--no-index 全量解析通过）
 - **v1.13.0（2026-10-12，新功能）**
   - 新增「主机监控」页面（侧边栏）：导入主机列表 CSV（IP, 端口, 名称;重复
     IP+端口 视为更新名称），通过 **tcping**（TCP 连接探测，3 秒超时，
