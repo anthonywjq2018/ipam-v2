@@ -271,7 +271,12 @@ def update_subnet(sid: int, body: SubnetBody, db: Session = Depends(get_db),
 @router.get("/tree")
 def subnets_by_switch(db: Session = Depends(get_db), _=Depends(require_db),
                       me=Depends(require_user)):
-    """按交换机分组的浏览视图：每台交换机下展示其 ARP 中发现的 VLAN 及关联网段。"""
+    """按交换机分组的浏览视图：每台交换机下展示其 ARP 中发现的 VLAN 及关联网段。
+
+    只统计 online 条目（最新一轮采集上报的地址）：ARP 表是"历史保留"设计,
+    消失的地址仅标记 offline 不删除,若不过滤,早已不存在的 VLAN 会一直
+    残留在视图中、地址数也虚高(离线行保留的是当时的 VLAN 归属)。
+    """
     from .. import collector
 
     switches = db.query(Switch).order_by(Switch.id).all()
@@ -298,7 +303,9 @@ def subnets_by_switch(db: Session = Depends(get_db), _=Depends(require_db),
     switch_groups = []
     for sw in switches:
         vlan_ips = {}
-        for e in db.query(ArpEntry).filter(ArpEntry.switch_id == sw.id).all():
+        for e in db.query(ArpEntry).filter(
+                ArpEntry.switch_id == sw.id,
+                ArpEntry.online.is_(True)).all():
             vlan_ips.setdefault(e.vlan or "", set()).add(e.ip)
         vlans = []
         for vlan, ips in vlan_ips.items():

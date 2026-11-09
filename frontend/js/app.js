@@ -748,12 +748,12 @@ async function viewSubnets() {
           <b>${esc(sw.name)}</b>
           <span class="badge neu">${esc(sw.vendor_label)}</span>
           <span class="mono">${esc(sw.ip)}</span>
-          <span style="color:var(--dim)">ARP ${sw.arp_total} 条</span>
+          <span style="color:var(--dim)">在线 ARP ${sw.arp_total} 条</span>
           <span class="badge ${sw.enabled ? "ok" : "err"}">${sw.enabled ? "启用" : "停用"}</span>
           ${sw.last_collect_at ? `<span class="badge ${sw.last_ok ? "ok" : "err"}">最近采集 ${fmtDT(sw.last_collect_at)}</span>` : ""}
         </div>
         <div class="table-wrap"><table class="table">
-          <thead><tr><th style="width:110px">VLAN</th><th style="width:90px">地址数</th><th>关联网段</th></tr></thead>
+          <thead><tr><th style="width:110px">VLAN</th><th style="width:90px">在线地址数</th><th>关联网段</th></tr></thead>
           <tbody>${vlanRows}</tbody></table></div>
       </div>`;
     }).join("");
@@ -2284,7 +2284,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.2"],
+      ["版本", "v1.14.3"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
