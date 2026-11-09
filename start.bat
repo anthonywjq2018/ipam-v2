@@ -24,6 +24,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
+for /f "delims=" %%v in ('python -c "import sys,struct;print(f'{sys.version_info[0]}.{sys.version_info[1]} {struct.calcsize(chr(80))*8}-bit')"') do echo [信息] 检测到 Python %%v（自带离线包支持 3.10~3.15 的 64 位版本）
+
 python -c "import fastapi, uvicorn" >nul 2>nul
 if errorlevel 1 (
     echo [信息] 首次运行，正在安装依赖，请稍候...
@@ -34,8 +36,10 @@ if errorlevel 1 (
         python -m pip install -r requirements.txt --quiet
     )
     if errorlevel 1 (
-        echo [错误] 依赖安装失败：离线环境请确认项目自带 wheels\ 目录完整；
-        echo        有网络的环境会自动改为在线安装，可重试。
+        echo [错误] 依赖安装失败。请核对上方显示的 Python 版本与位数：
+        echo        自带 wheels\ 支持 Python 3.10~3.15 的 64 位版本（64-bit），
+        echo        若显示 32-bit 或更老版本，请安装 64 位 Python 3.10+ 后重试；
+        echo        有网络的环境也可删除 wheels\ 目录改为在线安装。
         pause
         exit /b 1
     )

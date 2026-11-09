@@ -62,8 +62,10 @@ subprocess.run([sys.executable, "-m", "pip", "wheel", ".",
                 "--no-deps", "--no-build-isolation",
                 "-w", str(WHEELS_DIR)], cwd=src, check=True)
 
-# 4) 校验:wheel 为纯 Python 且可 import
-whl = next(WHEELS_DIR.glob("pyyaml-6.0.3-*.whl"))
+# 4) 校验:wheel 为纯 Python 且可 import(只认 py3-none-any,wheels/ 里可能
+#    已有同版本的官方平台 wheel,glob 会撞名)
+whl = WHEELS_DIR / "PyYAML-6.0.3-py3-none-any.whl"
+assert whl.exists(), "未生成 py3-none-any wheel"
 names = zipfile.ZipFile(whl).namelist()
 assert not any(n.endswith((".pyd", ".so")) for n in names), "发现二进制扩展!"
 assert whl.name.lower() == "pyyaml-6.0.3-py3-none-any.whl", "wheel 标签不是 py3-none-any: " + whl.name

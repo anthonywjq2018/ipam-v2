@@ -104,24 +104,28 @@ python run.py            # 默认 0.0.0.0:8765，可用环境变量 IPAM_PORT �
 
 ### 离线部署（目标机无外网）
 
-项目根目录 `wheels/` 内置全部依赖的预编译包（36 个 wheel，约 14MB，
-按 **Python 3.10 / Win64** 准备——3.10 各 Windows 版本均可安装），
-首次运行 `start.bat` 时**自动检测并离线安装，无需网络**：
-把整个项目文件夹（含 wheels/）拷贝到目标机，直接双击 `start.bat` 即可。
-已在干净虚拟环境完成端到端验证：纯离线安装依赖 → 启动服务 → 页面/API 全部正常。
+项目根目录 `wheels/` 内置全部依赖的预编译包（66 个 wheel，约 46MB，
+**覆盖 Python 3.10 ~ 3.15 全部版本 · 仅限 64 位**），首次运行 `start.bat`
+时**自动检测并离线安装，无需网络**：把整个项目文件夹（含 wheels/）拷贝到
+目标机，直接双击 `start.bat` 即可。启动时会先显示检测到的 Python 版本与
+位数，装不上时按提示核对即可。已在干净虚拟环境完成端到端验证：纯离线
+安装依赖 → 启动服务 → 页面/API 全部正常，并对 3.10~3.15 逐一做过断网
+解析闭环测试。
 
-在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整）：
+> 注意：32 位 Python 无法使用本包（显示 `32-bit` 时请改装 64 位 Python）。
+
+在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整，
+多版本就多跑几次，wheel 文件名不同会自动共存）：
 
 ```bash
 python -m pip download -r backend/requirements.txt -d wheels \
   --only-binary=:all: --python-version 3.10 --platform win_amd64 --implementation cp
 ```
 
-> 目标机 Python 与 wheels 版本不符时装不上（如 3.15 的机器用 3.10 的包）。
-> 若目标机只能装更新的 Python（如 3.15），注意 PyYAML 官方对其预编译包发布
-> 滞后且无 MSVC 时源码安装必失败——`tools/build_pure_pyyaml_wheel.py`
-> 可自制纯 Python 通用 wheel（py3-none-any，任意版本可装），放入 wheels/
-> 再执行上面的 pip download（加 `--find-links wheels`）即可。
+> PyYAML 官方对最新版 Python（如 3.15）的预编译包发布滞后且无 MSVC 时源码
+> 安装必失败——`tools/build_pure_pyyaml_wheel.py` 可自制纯 Python 通用 wheel
+> （py3-none-any，任意版本可装），放入 wheels/ 再执行上面的 pip download
+> （加 `--find-links wheels`）即可。
 
 ### 首次使用流程
 
@@ -330,6 +334,13 @@ python test_ssh_compat.py   # SSH 老设备兼容性测试（本地模拟 ssh-rs
 
 ## 更新记录
 
+- **v1.14.2（2026-11-09，修复·离线包多版本覆盖）**
+  - 修复：目标机 Python 不是 3.10 时（如 3.15 或其他版本）离线安装报
+    `sqlalchemy 无匹配版本`——wheels/ 由单一 3.10 版本扩充为
+    **3.10~3.15 全版本合集**（66 个 wheel，约 46MB），任何 64 位
+    Python 3.10+ 均可直接离线安装；已逐版本断网解析验证
+  - `start.bat` 启动时显示检测到的 Python 版本与位数，安装失败时
+    给出针对性提示（32 位 / 版本过老需换装 64 位 3.10+）
 - **v1.14.1（2026-11-09，调整·离线依赖改按 Python 3.10）**
   - `wheels/` 离线依赖包由 Python 3.15 改为 **3.10 / Win64**（36 个 wheel，
     14MB）——部分 Windows 环境装不上 3.15，统一按兼容面最广的 3.10 准备；
