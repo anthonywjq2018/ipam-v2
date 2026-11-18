@@ -178,17 +178,17 @@ def alerts(db: Session = Depends(get_db), _=Depends(require_db),
 @router.get("/notifications")
 def notifications(page: int = 1, size: int = 10, db: Session = Depends(get_db),
                   _=Depends(require_db), me=Depends(require_user)):
-    """设备上下线通知：最近 7 天的上线 / 离线事件，分页（默认每页 10 条）。
+    """设备上下线通知：最近 24 小时的上线 / 离线事件，分页（默认每页 10 条）。
 
     事件由采集流程自动记录（仅状态变化，不记心跳），
     条目形如「XX交换机的XXIP 备注 最近上线/离线时间XX」。
     """
     page = max(1, page)
     size = max(1, min(size, 100))
-    week_ago = datetime.now() - timedelta(days=7)
+    day_ago = datetime.now() - timedelta(hours=24)
     base = (db.query(ArpEvent)
             .filter(ArpEvent.event.in_(("online", "offline")),
-                    ArpEvent.occurred_at >= week_ago))
+                    ArpEvent.occurred_at >= day_ago))
     total = base.count()
     events = (base.order_by(ArpEvent.occurred_at.desc(), ArpEvent.id.desc())
               .offset((page - 1) * size).limit(size).all())
@@ -219,7 +219,7 @@ def notifications(page: int = 1, size: int = 10, db: Session = Depends(get_db),
             remarks[r.ip] = r.hostname or r.description or ""
 
     return {"generated_at": _fmt(datetime.now()),
-            "window_days": 7,
+            "window_hours": 24,
             "total": total, "page": page,
             "pages": (total + size - 1) // size,
             "items": [{

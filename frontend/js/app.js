@@ -642,7 +642,7 @@ async function viewDashboard() {
       ${alertHtml}
       <div class="card ntf-card">
         <div class="alert-title"><span class="alert-dot">⇅</span>设备上下线通知
-          <span class="alert-cnt" style="color:var(--muted);background:var(--panel-2);border-color:var(--border)">最近 7 天</span></div>
+          <span class="alert-cnt" style="color:var(--muted);background:var(--panel-2);border-color:var(--border)">最近 24 小时</span></div>
         <div id="ntf-list">加载中…</div>
         <div class="pager" id="ntf-pager"></div>
       </div>
@@ -657,7 +657,7 @@ async function viewDashboard() {
       </div>
     </div>`;
 
-  /* —— 上下线通知：最近 7 天,每页 10 条分页 —— */
+  /* —— 上下线通知：最近 24 小时,每页 10 条分页 —— */
   const loadNtf = async p => {
     const listEl = $("#ntf-list"), pagerEl = $("#ntf-pager");
     if (!listEl) return;
@@ -673,7 +673,7 @@ async function viewDashboard() {
             <span class="ntf-meta">— ${esc(x.switch_name || "未知交换机")}</span></span>
           <span class="ntf-time">${x.event === "online" ? "最近上线" : "最近离线"} ${fmtDT(x.occurred_at)}</span>
         </div>`).join("") ||
-        `<div class="empty" style="padding:18px"><p>最近 7 天无上下线事件</p></div>`;
+        `<div class="empty" style="padding:18px"><p>最近 24 小时无上下线事件</p></div>`;
       pagerEl.innerHTML = `<span>共 ${nt.total} 条 · 第 ${nt.page}/${nt.pages || 1} 页</span>
         <div class="pg-btns">
           <button class="btn btn-ghost btn-sm" id="ntf-prev" ${nt.page <= 1 ? "disabled" : ""}>上一页</button>
@@ -2284,7 +2284,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.3"],
+      ["版本", "v1.14.4"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'

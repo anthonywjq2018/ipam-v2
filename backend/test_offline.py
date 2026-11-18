@@ -353,7 +353,7 @@ def run():
               and c0["subnet"]["id"] == 1, str(c0))
         client.delete("/api/switches/%d" % sw3id, headers=H)
 
-        # —— 仪表盘设备上下线通知:最近 7 天 + 分页 ——
+        # —— 仪表盘设备上下线通知:最近 24 小时 + 分页 ——
         r = client.get("/api/stats/notifications?page=1&size=50", headers=H)
         nt = r.json()
         evs = nt.get("items") or []
@@ -375,19 +375,21 @@ def run():
         r = client.get("/api/stats/notifications?page=2&size=1", headers=H)
         check("notifications page 2 offset",
               r.json()["items"][0]["ip"] == evs[1]["ip"])
-        # 超过 7 天的事件不展示
+        # 超过 24 小时的事件不展示(2 天前与 10 天前均应被过滤)
         from datetime import timedelta
         from app.models import ArpEvent as _Ev
         with dbmod._state["session_factory"]() as sdb:
-            sdb.add(_Ev(ip="192.168.1.99", event="online", mac="548998b63f99",
-                        switch_id=swid, switch_name="SW-Core",
-                        occurred_at=datetime.now() - timedelta(days=10)))
+            for _ip, _days in (("192.168.1.98", 2), ("192.168.1.99", 10)):
+                sdb.add(_Ev(ip=_ip, event="online", mac="548998b63f9%s" % _ip[-2:],
+                            switch_id=swid, switch_name="SW-Core",
+                            occurred_at=datetime.now() - timedelta(days=_days)))
             sdb.commit()
         r = client.get("/api/stats/notifications?page=1&size=50", headers=H)
         old_total = r.json()["total"]
-        check("notifications 7-day window filters old event",
+        check("notifications 24h window filters old events",
               old_total == nt["total"]
-              and all(x["ip"] != "192.168.1.99" for x in r.json()["items"]),
+              and all(x["ip"] not in ("192.168.1.98", "192.168.1.99")
+                      for x in r.json()["items"]),
               "old=%s new=%s" % (nt["total"], old_total))
 
         # —— MAC 换 IP 检测 + 手动确认（一次性交换机,不污染主线数据） ——
