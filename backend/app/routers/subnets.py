@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..deps import require_db, require_user
 from ..errors import ApiError
-from ..models import ArpEntry, IpField, IpRecord, Subnet, Switch
+from ..models import ArpEntry, ArpEvent, IpField, IpRecord, Subnet, Switch
 from ..oui import vendor_of
 from ..security import csv_safe
 
@@ -392,6 +392,47 @@ def update_ip(sid: int, ip: str, body: IpUpdateBody,
     rec.extra = json.dumps(extra, ensure_ascii=False) if extra else None
     db.commit()
     return {"ok": True}
+
+
+@router.delete("/{sid}/ips/{ip}")
+def clear_ip(sid: int, ip: str, db: Session = Depends(get_db), _=Depends(require_db),
+             me=Depends(require_user)):
+    """清除离线地址：删除该 IP 的离线 ARP 记录、登记信息与上下线历史，地址恢复为空闲。
+
+    典型场景：使用人离职、设备撤走后地址长期显示离线（红色）。
+    仅对当前离线的地址开放——在线地址下一轮采集就会重新出现，清除只会
+    丢掉首次发现时间并多记一条"上线"事件。
+    """
+    from .switches import _collect_lock
+
+    subnet = _get_subnet(db, sid)
+    net = ipaddress.ip_network(subnet.cidr)
+    try:
+        addr = ipaddress.IPv4Address(ip.strip())
+    except ValueError:
+        raise ApiError(400, "BAD_IP", "IP 地址格式不正确")
+    if addr not in net:
+        raise ApiError(400, "IP_NOT_IN_SUBNET", "该 IP 不在子网范围内")
+    ip_str = str(addr)
+
+    # 与采集互斥：避免清除和"标记离线 / 重新上线"的 upsert 交错执行
+    with _collect_lock:
+        entries = db.query(ArpEntry).filter(ArpEntry.ip == ip_str).all()
+        if not entries:
+            raise ApiError(404, "NO_RECORD", "该地址没有离线记录")
+        if any(e.online for e in entries):
+            raise ApiError(409, "IP_ONLINE", "该地址当前在线，不能清除")
+        rec = db.query(IpRecord).filter(IpRecord.subnet_id == sid,
+                                        IpRecord.ip == ip_str).first()
+        events = db.query(ArpEvent).filter(ArpEvent.ip == ip_str).all()
+        for row in entries + events:
+            db.delete(row)
+        if rec is not None:
+            db.delete(rec)
+        db.commit()
+    return {"ok": True,
+            "cleared": {"arp": len(entries), "events": len(events),
+                        "record": rec is not None}}
 
 
 @router.get("/{sid}/export")

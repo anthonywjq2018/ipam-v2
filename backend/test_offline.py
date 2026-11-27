@@ -669,6 +669,62 @@ def run():
         r = client.get("/api/switches/%d/logs" % swid, headers=H)
         check("logs endpoint", r.status_code == 200)
 
+        # —— 清除离线地址:删离线记录/登记/历史 → 恢复空闲;在线地址拒绝(用例自建自清) ——
+        from datetime import timedelta as _td
+        from app.models import ArpEntry as _AE, ArpEvent as _AEv
+        with dbmod._state["session_factory"]() as sdb:
+            sdb.add(_AE(switch_id=swid, ip="192.168.1.77", mac="548998b63f77",
+                        vlan="10", interface="GE1/0/7", online=False,
+                        collected_at=datetime.now() - _td(days=40),
+                        last_seen_at=datetime.now() - _td(days=30)))
+            sdb.add_all([
+                _AEv(ip="192.168.1.77", event="online", mac="548998b63f77",
+                     switch_id=swid, switch_name="SW-Core",
+                     occurred_at=datetime.now() - _td(days=40)),
+                _AEv(ip="192.168.1.77", event="offline", mac="548998b63f77",
+                     switch_id=swid, switch_name="SW-Core",
+                     occurred_at=datetime.now() - _td(days=30)),
+            ])
+            sdb.commit()
+        r = client.patch("/api/subnets/1/ips/192.168.1.77", headers=H,
+                         json={"status": "registered", "hostname": "离职测试机",
+                               "fields": {"person": "测试离职"}})
+        check("clear: seed registered offline ip", r.status_code == 200, r.text[:60])
+        r = client.delete("/api/subnets/1/ips/192.168.1.10", headers=H)
+        check("clear online ip rejected -> 409", r.status_code == 409, str(r.status_code))
+        r = client.delete("/api/subnets/1/ips/192.168.2.77", headers=H)
+        check("clear ip outside subnet -> 400", r.status_code == 400, str(r.status_code))
+        r = client.delete("/api/subnets/1/ips/not-an-ip", headers=H)
+        check("clear bad ip -> 400", r.status_code == 400, str(r.status_code))
+        r = client.delete("/api/subnets/1/ips/192.168.1.78", headers=H)
+        check("clear ip without record -> 404", r.status_code == 404, str(r.status_code))
+        r = client.get("/api/stats/alerts", headers=H)
+        check("clear: seeded ip listed as registered-offline before",
+              any(x["ip"] == "192.168.1.77" for x in r.json()["offline"]))
+        r = client.delete("/api/subnets/1/ips/192.168.1.77", headers=H)
+        check("clear offline ip ok",
+              r.status_code == 200
+              and r.json().get("cleared") == {"arp": 1, "events": 2, "record": True},
+              r.text[:100])
+        r = client.get("/api/subnets/1/grid", headers=H)
+        cells = {c["ip"]: c for b in r.json()["blocks"] for c in b["cells"]}
+        check("cleared ip becomes free with no arp/record",
+              cells["192.168.1.77"]["status"] == "free"
+              and cells["192.168.1.77"]["arp"] == []
+              and cells["192.168.1.77"]["record"] is None,
+              str(cells["192.168.1.77"]))
+        check("online ip intact after rejected clear",
+              cells["192.168.1.10"]["status"] == "in_use")
+        r = client.get("/api/timeline?ip=192.168.1.77", headers=H)
+        check("cleared ip timeline emptied", r.json()["items"] == [], r.text[:80])
+        r = client.get("/api/stats/alerts", headers=H)
+        check("cleared ip leaves offline alerts",
+              not any(x["ip"] == "192.168.1.77" for x in r.json()["offline"]))
+        r = client.delete("/api/subnets/1/ips/192.168.1.77", headers=H)
+        check("clear twice -> 404", r.status_code == 404, str(r.status_code))
+        r = client.delete("/api/subnets/1/ips/192.168.1.78", headers=None)
+        check("clear without token -> 401", r.status_code == 401)
+
         # —— 数据治理:明细 / 登记率 / 离线超期 / 导出(须在级联删交换机之前) ——
         r = client.get("/api/governance/stats?days=30", headers=H)
         gs = r.json()

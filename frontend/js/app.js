@@ -1647,12 +1647,38 @@ function buildCellTip(c) {
   return html;
 }
 
+/* 离线地址清除的二次确认区：列出将被删除的内容 */
+function clearConfirmHtml(c) {
+  const rec = c.record;
+  const fdefs = (_gridPage && _gridPage.fields) || [];
+  const fv = (rec && rec.fields) || {};
+  const items = [`离线记录 ${c.arp.length} 条（${c.arp.map(a => fmtMac(a.mac)).join("、")}）`];
+  if (rec) {
+    const parts = [];
+    if (rec.hostname) parts.push(`主机名 ${rec.hostname}`);
+    if (rec.description) parts.push(`描述 ${rec.description}`);
+    fdefs.forEach(f => { if (fv[f.key]) parts.push(`${f.label} ${fv[f.key]}`); });
+    items.push(parts.length ? "登记信息：" + parts.join("，") : "登记信息");
+  }
+  items.push("上下线历史记录");
+  return `<div class="conflict-box" id="ip-clear-box" style="display:none">
+    <b>确认清除 ${esc(c.ip)}？</b>以下内容将被永久删除，该地址恢复为空闲：
+    <div style="margin-top:6px">${items.map(t => `· ${esc(t)}<br>`).join("")}</div>
+    <div style="display:flex;gap:8px;margin-top:10px">
+      <button class="btn btn-danger" id="ip-clear-ok">确认清除</button>
+      <button class="btn btn-ghost" id="ip-clear-no">取消</button>
+    </div>
+  </div>`;
+}
+
 function openIpModal(c) {
   const arp = (c.arp && c.arp[0]) || null;
   const fdefs = (_gridPage && _gridPage.fields) || [];
   const fv = (c.record && c.record.fields) || {};
   const cancel = h(`<button class="btn btn-ghost">取消</button>`);
   const ok = h(`<button class="btn btn-primary">保存</button>`);
+  /* 离线地址可一键清除（arp 列表按在线优先排序，首条离线即全部离线） */
+  const clearable = !!arp && !arp.online;
   const m = openModal({
     title: `IP 详情 · ${c.ip}`,
     wide: fdefs.length > 2,
@@ -1663,7 +1689,11 @@ function openIpModal(c) {
             <span>${esc(a.vendor || "未知厂商")}</span><span>${esc(a.switch_name)} · ${esc(a.interface || "—")}</span></div>`).join("")}
         </div>` : ""}
       ${arp
-        ? `<div class="arp-box"><div class="tt-sec-label">ARP 实时数据</div>
+        ? `<div class="arp-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+              <div class="tt-sec-label">ARP 实时数据</div>
+              ${clearable ? `<button class="btn btn-danger btn-sm" id="ip-clear-btn" title="删除该地址的离线记录、登记信息与上下线历史，恢复为空闲">清除此地址</button>` : ""}
+            </div>
             <div class="arp-row"><span>状态</span><b style="color:${arp.online ? "#16a34a" : "#ef4444"}">${arp.online ? "在线" : "离线（最近在线 " + fmtDT(arp.last_seen_at) + "）"}</b></div>
             <div class="arp-row"><span>MAC</span><b class="mono">${fmtMac(arp.mac)}</b></div>
             <div class="arp-row"><span>厂商</span><b>${esc(arp.vendor || "—")}</b></div>
@@ -1673,6 +1703,7 @@ function openIpModal(c) {
             <div class="arp-row"><span>首次发现</span><b>${fmtDT(arp.collected_at)}</b></div>
             <div class="arp-row"><span>${arp.online ? "最近采集" : "最近在线"}</span><b>${fmtDT(arp.last_seen_at)}</b></div></div>`
         : `<div class="arp-box muted-box">ARP 表中暂无记录（当前未在线）</div>`}
+      ${clearable ? clearConfirmHtml(c) : ""}
       <div class="tl-head">设备时间线 · 上线 / 离线 / MAC 变更</div>
       <div id="ip-timeline" class="timeline"><span class="tl-empty">加载中…</span></div>
       <div class="field"><label>登记状态</label>
@@ -1690,6 +1721,26 @@ function openIpModal(c) {
   $("#ip-status", m.body).value = c.record ? c.record.status : "registered";
   loadTimeline($("#ip-timeline", m.body), c.ip);
   cancel.onclick = closeModal;
+  const clearBtn = $("#ip-clear-btn", m.body);
+  if (clearBtn) {
+    /* 确认区内联在 ARP 框正下方（打开弹窗即可见）：模态框是单槽，
+       用 confirmDialog 会把 IP 弹窗顶掉 */
+    const box = $("#ip-clear-box", m.body);
+    clearBtn.onclick = () => { box.style.display = box.style.display === "none" ? "" : "none"; };
+    $("#ip-clear-no", m.body).onclick = () => { box.style.display = "none"; };
+    $("#ip-clear-ok", m.body).onclick = async e => {
+      const btn = e.currentTarget;
+      btn.disabled = true; btn.textContent = "清除中…";
+      try {
+        await api(`/api/subnets/${_gridPage.subnetId}/ips/${c.ip}`, { method: "DELETE" });
+        toast(`已清除 ${c.ip}，该地址恢复为空闲`, "success");
+        closeModal();
+        _gridPage.reload();
+      } catch (err) { /* toast 已弹 */
+        btn.disabled = false; btn.textContent = "确认清除";
+      }
+    };
+  }
   ok.onclick = async () => {
     const fields = {};
     $$(".ip-extra", m.body).forEach(el => { fields[el.dataset.key] = el.value.trim(); });
@@ -2284,7 +2335,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.4"],
+      ["版本", "v1.14.5"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
