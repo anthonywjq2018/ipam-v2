@@ -45,7 +45,7 @@ async def lifespan(_app: FastAPI):
     hosts_router.stop()
 
 
-app = FastAPI(title="Nebula IPAM", version="1.14.6", lifespan=lifespan,
+app = FastAPI(title="Nebula IPAM", version="1.14.7", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 

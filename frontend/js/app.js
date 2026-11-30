@@ -94,6 +94,32 @@ async function api(path, { method = "GET", body, silent = false } = {}) {
   return data;
 }
 
+/* 带登录态下载文件。window.open / <a href> 直接打开接口不会带 Authorization 头，
+   只会得到 401 的 JSON；统一用 fetch 取回文件再触发保存 */
+async function downloadFile(path, filename) {
+  const headers = {};
+  if (store.token) headers["Authorization"] = "Bearer " + store.token;
+  const res = await fetch(path, { headers });
+  if (!res.ok) {
+    let msg = "下载失败（" + res.status + "）";
+    try {
+      const data = await res.json();
+      if (data && typeof data.detail === "string") msg = data.detail;
+    } catch (e) { /* 响应不是 JSON，保留默认提示 */ }
+    if (res.status === 401) {
+      store.token = "";
+      store.user = null;
+      location.hash = "#/login";
+    }
+    throw new Error(msg);
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 /* ---------------- 弹窗 ---------------- */
 function closeModal() {
   const m = $("#modal-root .modal-mask");
@@ -1196,7 +1222,10 @@ async function viewHosts() {
     } catch (e) {}
     btn.disabled = false; btn.textContent = "⟳ 立即检测";
   };
-  $("#mh-tpl").onclick = () => window.open("/api/hosts/template", "_blank");
+  $("#mh-tpl").onclick = async () => {
+    try { await downloadFile("/api/hosts/template", "hosts-template.csv"); }
+    catch (e) { toast(e.message, "error"); }
+  };
   $("#mh-imp-btn").onclick = () => $("#mh-file").click();
   $("#mh-file").onchange = async () => {
     const f = $("#mh-file").files && $("#mh-file").files[0];
@@ -2335,7 +2364,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.6"],
+      ["版本", "v1.14.7"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
@@ -2381,7 +2410,10 @@ async function viewSettings() {
           <tbody>${rows}</tbody></table></div>`
       : `<div class="muted-box" style="margin-top:4px">暂无备份文件;点上方「导出备份文件」或启用自动备份</div>`;
     const dlUrl = name => `/api/backup/download/${encodeURIComponent(name)}`;
-    $$(".bk-dl").forEach(b => b.onclick = () => { window.open(dlUrl(b.dataset.name), "_blank"); });
+    $$(".bk-dl").forEach(b => b.onclick = async () => {
+      try { await downloadFile(dlUrl(b.dataset.name), b.dataset.name); }
+      catch (e) { toast(e.message, "error"); }
+    });
     $$(".bk-del").forEach(b => b.onclick = async () => {
       if (await confirmDialog(`确定删除备份 ${b.dataset.name}?`, { danger: true })) {
         try { await api(`/api/backup/${encodeURIComponent(b.dataset.name)}`, { method: "DELETE" }); loadBackup(); }
