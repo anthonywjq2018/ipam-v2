@@ -228,6 +228,8 @@ ipam/
 │   ├── requirements.txt
 │   ├── config.json         # 运行时生成：密钥 + 存储方案（勿提交到 git）
 │   ├── data/ipam.db        # SQLite 数据文件（默认存储）
+│   ├── backups/            # 自动备份与恢复前快照（运行时生成）
+│   ├── logs/ipam.log       # 服务端日志（运行时生成，5MB × 3 份滚动）
 │   ├── app/
 │   │   ├── main.py         # FastAPI 入口 + 静态托管
 │   │   ├── db.py           # 引擎管理（SQLite 默认 / MySQL 切换与回退）
@@ -237,6 +239,7 @@ ipam/
 │   │   └── routers/        # setup(存储) / auth / switches / subnets(含 tree) / dashboard
 │   ├── seed_now.py         # 演示数据生成（可选）
 │   ├── test_offline.py     # 离线端到端测试（无需 MySQL）
+│   ├── test_restore_file.py # 备份恢复测试（临时目录里的真实 SQLite 文件）
 │   ├── test_parser.py      # ARP 解析器测试
 │   └── test_ssh_compat.py  # SSH 老设备兼容性测试（paramiko 版本回归）
 └── frontend/
@@ -335,6 +338,14 @@ ipam/
 **Q：多人同时采集会冲突吗？**
 不会。每次采集为覆盖式更新（先清空该交换机旧 ARP 记录再写入），Web 端并发安全。
 
+**Q：页面提示「服务器内部错误」，日志在哪里？**
+服务端日志在 `backend/logs/ipam.log`（随服务运行自动生成，5MB × 3 份滚动），
+用记事本打开翻到末尾即可看到完整报错（`ERROR` 开头的记录，下面是堆栈）。
+`start.bat` 是把服务放在隐藏窗口里运行的，控制台输出看不到，排查问题以这个文件为准。
+
+**Q：恢复备份提示「数据库文件正被其他操作占用」？**
+有其他操作（采集、检测等）正在使用数据库，等几秒再点一次即可。恢复失败不会改动当前数据。
+
 ## 安全说明
 
 - `backend/config.json` 含密钥与数据库口令，请妥善保管，不要提交到代码仓库
@@ -345,13 +356,33 @@ ipam/
 
 ```bash
 cd backend
-python test_parser.py       # ARP 解析器单元测试
-python test_offline.py      # 全链路离线测试（内存 SQLite，不写文件）
-python test_ssh_compat.py   # SSH 老设备兼容性测试（本地模拟 ssh-rsa-only 服务端）
+python test_parser.py         # ARP 解析器单元测试
+python test_offline.py        # 全链路离线测试（内存 SQLite，不写文件）
+python test_restore_file.py   # 备份恢复（临时目录里的真实 SQLite 文件，覆盖 Windows 文件占用场景）
+python test_startup_collect.py # 启动即采集（配置分支 / 采集来源 / 数据库未就绪）
+python test_ssh_compat.py     # SSH 老设备兼容性测试（本地模拟 ssh-rsa-only 服务端）
 ```
 
 ## 更新记录
 
+- **v1.14.8（2026-11-30，修复·备份恢复失败 + 服务端日志）**
+  - 修复：在 Windows 上恢复任何备份都会失败（页面提示「服务器内部错误，
+    请查看服务端日志」）。原因是恢复的最后一步要用备份里的文件替换当前数据库
+    文件，而此时仍有连接占用着它：处理恢复请求自己的登录校验占一个；原代码在
+    替换前"重建引擎"又会立刻打开新的；被替换掉的旧引擎还可能留有一个等垃圾
+    回收才关闭的连接。与备份版本新旧无关，自首个版本起即存在
+    （该问题在全新安装后立刻恢复时最容易出现）
+  - 修复：恢复后没有补建数据表——用旧版本备份恢复到新版本时，新版本增加的表
+    会缺失；现在恢复后自动补齐
+  - 修复：恢复前快照文件名只精确到秒，同一秒内连续恢复会覆盖上一份快照
+  - 恢复失败时给出明确提示（如「数据库文件正被其他操作占用，请稍后重试」），
+    并自动让服务恢复可用、清理本次多留的快照与临时文件
+  - 新增服务端日志 `backend/logs/ipam.log`（5MB × 3 份滚动）：此前服务运行在
+    隐藏窗口里，控制台输出全部丢弃，出现内部错误时无日志可查；现在启动过程、
+    每个请求和完整报错堆栈都写入该文件，页面提示也改为指向它
+  - 新增 `test_restore_file.py`（23 项）：在临时目录里用真实的 SQLite 文件经真实
+    接口跑完整恢复流程。原有测试用的是内存库并跳过了"替换文件"这一步，
+    所以一直没发现这个问题
 - **v1.14.7（2026-11-30，修复·下载报"未登录或令牌缺失"）**
   - 修复：系统设置 → 备份文件列表点「下载」弹出一页 JSON
     `{"code":"UNAUTHORIZED","detail":"未登录或令牌缺失"}`——原实现用 `window.open`

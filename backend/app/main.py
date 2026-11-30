@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Nebula IPAM · FastAPI 主入口。"""
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -45,7 +46,7 @@ async def lifespan(_app: FastAPI):
     hosts_router.stop()
 
 
-app = FastAPI(title="Nebula IPAM", version="1.14.7", lifespan=lifespan,
+app = FastAPI(title="Nebula IPAM", version="1.14.8", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -73,14 +74,18 @@ async def validation_error_handler(_req: Request, exc: RequestValidationError):
                         content={"code": "BAD_REQUEST", "detail": msg})
 
 
+log = logging.getLogger("ipam")
+
+
 @app.exception_handler(Exception)
 async def fallback_error_handler(_req: Request, exc: Exception):
-    # 内部错误详情(可能含 SQL/路径)不回传客户端,只在服务端日志留痕
-    import traceback
-    traceback.print_exception(type(exc), exc, exc.__traceback__)
+    # 内部错误详情(可能含 SQL/路径)不回传客户端,连同堆栈记入服务端日志
+    # (backend/logs/ipam.log,由 run.py 的日志配置落盘)
+    log.error("未处理异常 %s %s", _req.method, _req.url.path,
+              exc_info=(type(exc), exc, exc.__traceback__))
     return JSONResponse(status_code=500,
                         content={"code": "SERVER_ERROR",
-                                 "detail": "服务器内部错误,请查看服务端日志"})
+                                 "detail": "服务器内部错误，详情见服务端日志 backend/logs/ipam.log"})
 
 
 app.include_router(setup_router.router)

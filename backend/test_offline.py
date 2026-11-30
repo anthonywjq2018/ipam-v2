@@ -1012,8 +1012,10 @@ def run():
         tmp_db = Path(tmpdir) / "restored.db"
         orig_db_file, orig_bdir = bk.DB_FILE, bk.BACKUP_DIR
         orig_reinit = _dbmod.reinit_sqlite_engine
+        orig_dispose = _dbmod.dispose_engine
         bk.DB_FILE, bk.BACKUP_DIR = tmp_db, Path(tmpdir)
         _dbmod.reinit_sqlite_engine = lambda: None
+        _dbmod.dispose_engine = lambda: None  # 内存库的连接一关数据就没了,只测业务逻辑
         try:
             with dbmod._state["session_factory"]() as sdb:
                 zbytes = bk.build_backup_zip(sdb)
@@ -1073,6 +1075,7 @@ def run():
         finally:
             bk.DB_FILE, bk.BACKUP_DIR = orig_db_file, orig_bdir
             _dbmod.reinit_sqlite_engine = orig_reinit
+            _dbmod.dispose_engine = orig_dispose
             if cfg_text is not None:
                 _dbmod.APP_DIR.joinpath("config.json").write_text(
                     cfg_text, encoding="utf-8")

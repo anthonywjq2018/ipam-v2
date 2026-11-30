@@ -6,6 +6,7 @@
 配置了 MySQL 但连接失败时，自动回退 SQLite，保证系统可用。
 """
 import threading
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -21,7 +22,11 @@ SQLITE_FILE = DATA_DIR / "ipam.db"
 
 _lock = threading.Lock()
 _state = {"engine": None, "session_factory": None, "ready": False,
-          "error": None, "fallback": False, "current": None}
+          "error": None, "fallback": False, "current": None,
+          # 本进程创建过的最近几个引擎。被替换掉的旧引擎在销毁时若还有借出的
+          # 连接，该连接归还后会留在旧池里保持打开——Windows 下会一直占用
+          # SQLite 文件，替换文件（恢复备份）时必须把它一起关掉
+          "engines": deque(maxlen=5)}
 
 
 def build_url(storage: dict, with_database: bool = True) -> str:
@@ -67,6 +72,8 @@ def _install(engine, current: str, fallback: bool = False):
     with _lock:
         old = _state["engine"]
         _state["engine"] = engine
+        if engine not in _state["engines"]:
+            _state["engines"].append(engine)
         _state["session_factory"] = sessionmaker(
             bind=engine, autoflush=False, autocommit=False,
             expire_on_commit=False, future=True,
@@ -177,8 +184,27 @@ def post_create():
     seed_ip_fields()
 
 
+def dispose_engine():
+    """关闭连接池里的全部连接，不重建引擎。
+
+    恢复备份、替换数据库文件之前调用。Windows 下数据库文件只要被任一连接
+    打开就无法替换，而 reinit_sqlite_engine() 会立刻重新打开文件，
+    不能用它来"释放连接"。
+
+    连历史上被替换掉的旧引擎一起处理：旧引擎销毁时如果还有借出的连接，
+    它在归还后会留在旧池里保持打开，成为没人管理的"僵尸"连接。
+    """
+    with _lock:
+        engines = list(_state["engines"])
+    for eng in engines:
+        try:
+            eng.dispose()
+        except Exception:
+            pass
+
+
 def reinit_sqlite_engine():
-    """恢复备份后重建 SQLite 引擎（旧连接必须先释放再替换文件）。"""
+    """数据库文件替换之后重建 SQLite 引擎（新文件上的新连接池 + 存量迁移）。"""
     eng = _state.get("engine")
     if eng is not None:
         try:

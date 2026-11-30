@@ -17,6 +17,7 @@ pre-switch-*.db
 
 # 日志与临时文件
 *.log
+backend/logs/
 tmp_*.py
 
 # 离线依赖包(体积大,不入库;用 pip download 重新生成,见 README 离线部署)

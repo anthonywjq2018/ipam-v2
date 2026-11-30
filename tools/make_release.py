@@ -28,7 +28,8 @@ MANIFEST = "版本信息.txt"
 MARK = "本目录由 tools/make_release.py 生成"
 
 # 运行数据与密钥（相对项目根目录），绝不外带
-EXACT = {".git", "backend/config.json", "backend/data", "backend/backups"}
+EXACT = {".git", "backend/config.json", "backend/data", "backend/backups",
+         "backend/logs"}
 # 任意层级都跳过的目录名 / 文件名通配
 SKIP_DIRS = {"__pycache__", ".venv", "venv", ".pytest_cache", ".idea", ".vscode"}
 SKIP_FILES = ("*.pyc", "*.pyo", "*.log", "*.db", "*.db.bak", "*.db-wal", "*.db-shm",
@@ -144,7 +145,7 @@ def verify(target: Path):
         problems.append("wheels/ 下没有离线依赖包")
     for p in target.rglob("*"):
         rel = p.relative_to(target).as_posix()
-        if p.is_dir() and p.name in {".git", "__pycache__", "data", "backups"}:
+        if p.is_dir() and p.name in {".git", "__pycache__", "data", "backups", "logs"}:
             problems.append("混入目录 " + rel)
         elif p.is_file() and (p.name == "config.json" or p.suffix.lower() in
                               {".log", ".db", ".pyc", ".pyo"}):

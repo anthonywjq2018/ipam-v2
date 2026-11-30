@@ -13,6 +13,7 @@ manifest 应用标识),并自动保存 pre-restore 快照。自动备份由独�
 
 注:整库备份/恢复面向默认 SQLite 存储;MySQL 模式暂不支持。
 """
+import gc
 import io
 import json
 import re
@@ -140,13 +141,43 @@ def _validate_backup(zf: zipfile.ZipFile) -> None:
 
 def _write_snapshot(prefix: str, data: bytes) -> str:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    name = "{}-{}.zip".format(prefix, datetime.now().strftime("%Y%m%d-%H%M%S"))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = "{}-{}.zip".format(prefix, stamp)
+    seq = 2
+    while (BACKUP_DIR / name).exists():
+        # 同一秒内连续两次恢复：不能覆盖上一份快照，否则再早的状态就无法回退
+        name = "{}-{}-{}.zip".format(prefix, stamp, seq)
+        seq += 1
     (BACKUP_DIR / name).write_bytes(data)
     return name
 
 
+def _replace_db_file(tmp: Path) -> None:
+    """关闭全部连接后，用 tmp 替换当前数据库文件。
+
+    Windows 下数据库文件只要被任一连接打开就无法替换（拒绝访问）。
+    采集 / 巡检 / 主机检测等后台线程可能正短暂占用文件，失败时重试几次。
+    """
+    last = None
+    for attempt in range(6):
+        dbmod.dispose_engine()
+        if attempt == 0:
+            # 被替换掉的旧引擎在销毁时若还有借出的连接，归还后会留在已和引擎
+            # 脱钩的旧池子里保持打开，要等循环垃圾回收才会关闭。这些对象此刻
+            # 已无人引用，主动回收一次，让它们立刻放开数据库文件
+            gc.collect()
+        try:
+            tmp.replace(DB_FILE)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(0.5)
+    raise ApiError(409, "DB_FILE_BUSY",
+                   "数据库文件正被其他操作占用，暂时无法恢复，请稍后重试") from last
+
+
 def restore_backup_bytes(data: bytes) -> dict:
-    """校验 → pre-restore 快照 → 覆盖 db 与密钥 → 重建引擎。"""
+    """校验 → pre-restore 快照 → 关闭连接并覆盖 db 与密钥 → 重建引擎。"""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except Exception:
@@ -174,9 +205,34 @@ def restore_backup_bytes(data: bytes) -> dict:
     dbmod.DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = DB_FILE.with_suffix(".restore-tmp")
     tmp.write_bytes(db_bytes)
-    dbmod.reinit_sqlite_engine()          # 释放旧连接
-    tmp.replace(DB_FILE)                  # 原子替换
-    dbmod.reinit_sqlite_engine()          # 用新文件重建引擎(建表幂等补齐)
+    from .routers.switches import _collect_lock
+    try:
+        # 与采集互斥：采集期间会长时间占用数据库文件，并发时替换必然失败
+        with _collect_lock:
+            _replace_db_file(tmp)             # 关闭全部连接后替换文件
+            # 旧库遗留的日志 / WAL 伴生文件属于已被替换的旧文件，
+            # 必须在新库第一次打开之前清掉，否则会被当成待回滚的日志
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    DB_FILE.with_name(DB_FILE.name + suffix).unlink()
+                except OSError:
+                    pass
+            dbmod.reinit_sqlite_engine()      # 在新文件上重建连接池
+            dbmod.create_tables()             # 旧版本备份里没有的表在这里补齐
+    except Exception:
+        dbmod.reinit_sqlite_engine()          # 没换成也要让服务恢复可用
+        if pre:
+            # 本次恢复没成功、当前数据没变，刚留的快照是多余的，不留着堆积
+            try:
+                (BACKUP_DIR / pre).unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
     cfg = load_config()
     cfg["secret_key"] = secret
@@ -273,8 +329,8 @@ def export_backup(db: Session = Depends(get_db), _=Depends(require_db),
 
 
 @router.post("/restore")
-async def restore_backup(file: UploadFile, _=Depends(require_db),
-                         me=Depends(require_user)):
+async def restore_backup(file: UploadFile, db: Session = Depends(get_db),
+                         _=Depends(require_db), me=Depends(require_user)):
     if dbmod.current_storage() != "sqlite":
         raise ApiError(400, "NOT_SQLITE", "整库恢复仅支持 SQLite 存储模式")
     data = await file.read()
@@ -282,6 +338,9 @@ async def restore_backup(file: UploadFile, _=Depends(require_db),
         raise ApiError(400, "EMPTY_FILE", "备份文件为空")
     if len(data) > 200 * 1024 * 1024:
         raise ApiError(400, "TOO_LARGE", "备份文件超过 200MB 上限")
+    # 登录校验用的就是上面这个会话（同一请求内依赖结果共用），它此刻仍占着
+    # 数据库文件；Windows 下文件被占用就无法替换，必须先关掉再恢复
+    db.close()
     result = restore_backup_bytes(data)
     msg = "恢复完成"
     if result.get("pre_restore"):
