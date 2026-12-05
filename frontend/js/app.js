@@ -137,7 +137,19 @@ function openModal({ title, body, footer, wide }) {
   const footEl = mask.querySelector(".modal-foot");
   if (Array.isArray(footer) && footer.length) footer.forEach(b => footEl.appendChild(b));
   else footEl.remove();
-  mask.addEventListener("mousedown", e => { if (e.target === mask) closeModal(); });
+  /* 点遮罩关闭:按下和松开都落在遮罩上才算一次。不用 mousedown 直接关——双击按钮 / 拓扑节点时,
+     第二次按下会落在刚出现的遮罩上,弹窗一闪就被关掉。所以打开后 600ms 内(比系统的双击间隔 500ms
+     略长)按在遮罩上的点击一律忽略;之后只要点击间隔不超过 600ms 就继续忽略(连点算一个动作) */
+  const openedAt = performance.now();
+  let downOnMask = false, downAt = 0, ignoredAt = 0;
+  mask.addEventListener("pointerdown", e => {
+    downOnMask = e.target === mask;
+    downAt = performance.now();
+    if (downOnMask && (downAt - openedAt < 600 || downAt - ignoredAt < 600)) ignoredAt = downAt;
+  });
+  mask.addEventListener("click", e => {
+    if (e.target === mask && downOnMask && downAt !== ignoredAt) closeModal();
+  });
   mask.querySelector(".modal-x").onclick = closeModal;
   $("#modal-root").appendChild(mask);
   return { close: closeModal, root: mask, body: bodyEl };
@@ -1953,6 +1965,7 @@ async function jumpToIp(ip) {
 }
 
 async function viewTopology() {
+  let showEndpoints = localStorage.getItem("ipam_topo_ep") !== "0";   /* 是否在图上显示终端 */
   const page = buildShell("topology");
   page.innerHTML = pageHead("网络拓扑",
       "根据 LLDP 邻居还原交换机之间的连线；邻居的管理地址、下挂终端由 ARP 表与 MAC 地址表自动关联",
@@ -1968,6 +1981,7 @@ async function viewTopology() {
             <span><i class="tg-line one"></i>仅单侧上报</span>
           </div>
           <div class="topo-ctl">
+            <label class="topo-check" title="终端(PC、摄像头等)较多时可以先隐藏,只看交换机之间的连线"><input type="checkbox" id="topo-endpoints"${showEndpoints ? " checked" : ""}>显示终端</label>
             <button class="btn btn-sm btn-ghost" id="topo-fit" title="缩放到全部节点可见">⤢ 适应窗口</button>
             <button class="btn btn-sm btn-ghost" id="topo-zoom-out" title="缩小">－</button>
             <span class="mono topo-zoom" id="topo-zoom">100%</span>
@@ -1976,7 +1990,7 @@ async function viewTopology() {
         </div>
         <div class="topo-wrap" id="topo-wrap">
           <svg id="topo-svg" xmlns="http://www.w3.org/2000/svg"><g id="topo-root">
-            <g id="tg-edges"></g><g id="tg-nodes"></g></g></svg>
+            <g id="tg-edges"></g><g id="tg-nodes"></g><g id="tg-over"></g></g></svg>
           <div class="topo-tip">拖动空白处平移 · 滚轮缩放 · 可拖动节点调整位置 · 点击节点看详情</div>
           <div class="topo-msg hidden" id="topo-msg"></div>
         </div>
@@ -1995,14 +2009,22 @@ async function viewTopology() {
         <div id="topo-table"></div>
        </div>`;
   const svg = $("#topo-svg"), root = $("#topo-root"), gE = $("#tg-edges"), gN = $("#tg-nodes"),
-      wrap = $("#topo-wrap");
+      gO = $("#tg-over"), wrap = $("#topo-wrap");
   let topo = null, nodes = new Map(), edges = [];
-  let k = 1, tx = 0, ty = 0, drag = null, hoverKey = "";
+  let k = 1, tx = 0, ty = 0, drag = null, hoverKey = "", viewTouched = false;
+  let overCards = [];                 // 判断连线有没有被卡片挡住时用的全部节点(每次重画连线时更新)
 
   $("#topo-refresh").onclick = load;
   $("#topo-kind").onchange = renderTable;
   $("#topo-q").oninput = debounce(renderTable, 150);
   $("#topo-fit").onclick = () => fit();
+  $("#topo-endpoints").onchange = e => {
+    showEndpoints = e.target.checked;
+    localStorage.setItem("ipam_topo_ep", showEndpoints ? "1" : "0");
+    hoverKey = "";
+    tipOff();
+    build(); layout(); draw(); fit(); hint();
+  };
   $("#topo-zoom-in").onclick = () => zoomAt(1.25);
   $("#topo-zoom-out").onclick = () => zoomAt(0.8);
 
@@ -2010,27 +2032,32 @@ async function viewTopology() {
     nodes = new Map();
     (topo.managed || []).forEach(m => nodes.set("m:" + m.id, {
       key: "m:" + m.id, managed: true, name: m.name, ip: m.ip || "", kind: "managed",
-      sub: [m.vendor_label, `${m.ports_up}/${m.ports_total} 口 up`].filter(Boolean).join(" · "),
+      sub: [m.vendor_label, `${m.ports_up}/${m.ports_total} up`].filter(Boolean).join(" · "),
       x: 0, y: 0, deg: 0, data: m }));
-    (topo.unmanaged || []).forEach(u => nodes.set(u.key, {
+    (topo.unmanaged || []).forEach(u => {
+      if (!showEndpoints && u.kind === "endpoint") return;
+      nodes.set(u.key, {
       key: u.key, managed: false, name: u.display_name || u.name, ip: u.mgmt || "", kind: u.kind,
-      sub: [u.vendor_label || "厂商未知", (TOPO_KIND[u.kind] || {}).short,
-            u.host_count ? `下挂 ${u.host_count} 台` : ""].filter(Boolean).join(" · "),
-      x: 0, y: 0, deg: 0, data: u }));
+      sub: [u.vendor_label || "厂商未知", u.host_count ? `下挂 ${u.host_count} 台` : "",
+            u.kind !== "switch" ? (TOPO_KIND[u.kind] || {}).short : ""].filter(Boolean).join(" · "),
+      x: 0, y: 0, deg: 0, data: u });
+    });
     const keyOf = r => r.type === "managed" ? "m:" + r.id : r.key;
     edges = (topo.edges || []).map(e => ({ a: keyOf(e.src), b: keyOf(e.dst), pa: e.src_port || "",
       pb: e.dst_port || "", both: !!e.both_ways }))
       .filter(e => nodes.has(e.a) && nodes.has(e.b));
   }
 
-  /* 分层布局:每个连通分量从「连线最多的已纳管交换机」出发按 BFS 分层,自左向右排列;
-     同一层的节点太多时折成几列,星型拓扑不会被拉成一条长竖线。每列放几个节点
-     (3~9)按画布的宽高比挑——选一个放进去之后缩放最大的 */
+  /* 布局:每个连通分量从「连线最多的已纳管交换机」出发按 BFS 分层。
+     - 一般的树:分层布局,自左向右排列,同一层放不下时折成几列;两遍重心排序让相连的节点排在相近的行。
+       每列放几个节点(3~9)按画布的宽高比挑——选一个放进去之后缩放最大的
+     - 单汇聚的星型(根 + 一圈邻居,≥7 个):邻居沿一个圆角矩形环排在四周,连线从汇聚节点的四个方向
+       放射状引出——不会从别的卡片后面穿过,端口标签也不会全挤在一条侧边上 */
   function layout() {
     const adj = new Map([...nodes.keys()].map(k2 => [k2, new Set()]));
     edges.forEach(e => { adj.get(e.a).add(e.b); adj.get(e.b).add(e.a); });
     nodes.forEach(n => { n.deg = adj.get(n.key).size; });
-    const COL = TG_NW + 104, ROW = TG_NH + 40, GAP = 40, seen = new Set(), comps = [];
+    const COL = TG_NW + 104, ROW = TG_NH + 40, GAP = 40, seen = new Set(), comps = [], lone = [];
     for (;;) {
       let start = null;
       nodes.forEach(n => {
@@ -2038,6 +2065,7 @@ async function viewTopology() {
         if (!start || n.managed > start.managed || (n.managed === start.managed && n.deg > start.deg)) start = n;
       });
       if (!start) break;
+      if (!start.deg) { seen.add(start.key); lone.push(start.key); continue; }   /* 没有连线的孤立节点 */
       const levels = [[start.key]], dist = new Map([[start.key, 0]]);
       for (let li = 0; li < levels.length; li++) {
         const next = [];
@@ -2047,36 +2075,129 @@ async function viewTopology() {
         if (next.length) levels.push(next);
       }
       levels.forEach(lv => lv.forEach(key => seen.add(key)));
-      /* 两遍重心排序:相连的节点尽量排在相近的行,减少连线交叉 */
-      const pos = new Map();
-      const remember = () => levels.forEach(lv => lv.forEach((key, i) => pos.set(key, i)));
-      const bary = (key, lv) => {
-        const ps = lv.filter(p => adj.get(key).has(p)).map(p => pos.get(p));
-        return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : pos.get(key);
-      };
-      remember();
-      for (let pass = 0; pass < 2 && levels.length > 1; pass++) {
-        for (let li = 1; li < levels.length; li++)
-          levels[li].sort((a, b) => bary(a, levels[li - 1]) - bary(b, levels[li - 1]));
-        for (let li = levels.length - 2; li >= 1; li--)
-          levels[li].sort((a, b) => bary(a, levels[li + 1]) - bary(b, levels[li + 1]));
-        remember();
-      }
       comps.push(levels);
     }
     const box = wrap.getBoundingClientRect();
     const W = Math.max(320, box.width - 70), H = Math.max(240, box.height - 60);
-    const colsOf = r => comps.reduce((s, lvs) => s + lvs.reduce((a, lv) => a + Math.ceil(lv.length / r), 0), 0);
-    const rowsOf = r => comps.reduce((m, lvs) => Math.max(m, ...lvs.map(lv => Math.min(lv.length, r))), 1);
+    const isStar = lvs => lvs.length === 2 && lvs[1].length >= 7;
+    const layers = comps.filter(lvs => !isStar(lvs));
+
+    /* 两遍重心排序:相连的节点尽量排在相近的行,减少连线交叉 */
+    const pos = new Map();
+    const remember = lvs => lvs.forEach(lv => lv.forEach((key, i) => pos.set(key, i)));
+    const bary = (key, lv) => {
+      const ps = lv.filter(p => adj.get(key).has(p)).map(p => pos.get(p));
+      return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : pos.get(key);
+    };
+    layers.forEach(lvs => {
+      remember(lvs);
+      for (let pass = 0; pass < 2 && lvs.length > 1; pass++) {
+        for (let li = 1; li < lvs.length; li++)
+          lvs[li].sort((a, b) => bary(a, lvs[li - 1]) - bary(b, lvs[li - 1]));
+        for (let li = lvs.length - 2; li >= 1; li--)
+          lvs[li].sort((a, b) => bary(a, lvs[li + 1]) - bary(b, lvs[li + 1]));
+        remember(lvs);
+      }
+    });
+    const colsOf = r => layers.reduce((s, lvs) => s + lvs.reduce((a, lv) => a + Math.ceil(lv.length / r), 0), 0);
+    const rowsOf = r => layers.reduce((m, lvs) => Math.max(m, ...lvs.map(lv => Math.min(lv.length, r))), 1);
     const extent = (n, size, gap) => Math.max(size, (n - 1) * gap + size);   /* n 列 / 行占的总长 */
     let MAXROWS = 6, best = 0;
     for (let r = 3; r <= 9; r++) {
-      const z = Math.min(W / (extent(colsOf(r), TG_NW, COL) + (comps.length - 1) * GAP),
+      const z = Math.min(W / (extent(colsOf(r), TG_NW, COL) + (layers.length - 1) * GAP),
                          H / extent(rowsOf(r), TG_NH, ROW));
       if (z > best + 1e-6) { best = z; MAXROWS = r; }
     }
+
+    /* 圆角矩形环:半宽 A、半高 B、圆角半径 c;弧长参数 s=0 从顶边左端出发,屏幕上顺时针走一圈
+       (顶边向右 → 右边向下 → 底边向左 → 左边向上)。返回坐标和切线方向 { x, y, tx, ty } */
+    function ringAt(A, B, c, s) {
+      const hu = Math.max(0, A - c), hv = Math.max(0, B - c), q = Math.PI * c / 2;
+      const P = 4 * (q + hu + hv);
+      s = ((s % P) + P) % P;
+      const corner = (cx, cy, a0) => { const a = a0 + s / c; return { x: cx + c * Math.cos(a), y: cy + c * Math.sin(a), tx: -Math.sin(a), ty: Math.cos(a) }; };
+      const seg = (len, f) => { if (s <= len) return f(); s -= len; return null; };
+      return seg(2 * hu, () => ({ x: -hu + s, y: -B, tx: 1, ty: 0 }))
+        || seg(q, () => corner(hu, -hv, -Math.PI / 2))
+        || seg(2 * hv, () => ({ x: A, y: -hv + s, tx: 0, ty: 1 }))
+        || seg(q, () => corner(hu, hv, 0))
+        || seg(2 * hu, () => ({ x: hu - s, y: B, tx: -1, ty: 0 }))
+        || seg(q, () => corner(-hu, hv, Math.PI / 2))
+        || seg(2 * hv, () => ({ x: -A, y: hv - s, tx: 0, ty: -1 }))
+        || seg(q, () => corner(-hu, -hv, Math.PI))
+        || { x: -hu, y: -B, tx: 1, ty: 0 };
+    }
+    /* n 张卡片沿环排开:相邻两张沿环至少隔开 gap。卡片沿切线方向占的长度 = 宽·|tx| + 高·|ty|,
+       跟它落在环的哪个方位有关(顶边 / 底边占 178,左右两侧只占 66),所以迭代几轮 */
+    function ringPlace(n, A, B, c, gap) {
+      const P = 4 * (Math.PI * c / 2 + Math.max(0, A - c) + Math.max(0, B - c));
+      const ext = p => TG_NW * Math.abs(p.tx) + TG_NH * Math.abs(p.ty);
+      let pos = Array.from({ length: n }, (_, i) => i * P / n);
+      for (let round = 0; round < 10; round++) {
+        const pts = pos.map(s => ringAt(A, B, c, s));
+        const need = pts.map((p, i) => (ext(p) + ext(pts[(i + 1) % n])) / 2 + gap);
+        const total = need.reduce((a, b) => a + b, 0);
+        if (total > P) return null;
+        const slack = (P - total) / n;
+        let s = 0;
+        pos = need.map(v => { const at = s; s += v + slack; return at; });
+      }
+      return pos.map(s => ringAt(A, B, c, s));
+    }
+    /* 星型分量:根在中间;邻居按类型(交换机 → AP → 其他 → 终端)和名称排好后,从左上角起顺时针放一圈。
+       环的宽高跟着画布的宽高比走,在放得下的前提下让缩放最大(二分缩放) */
+    function ringStar(levels, W, H) {
+      const RANK = { switch: 1, ap: 2, unknown: 3, endpoint: 4 };
+      const order = levels[1].slice().sort((a, b) => {
+        const x = nodes.get(a), y = nodes.get(b);
+        return ((RANK[x.kind] || 3) - (RANK[y.kind] || 3))
+          || x.name.localeCompare(y.name, "zh-Hans-CN", { numeric: true });
+      });
+      const clash = pts => {
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          if (Math.abs(p.x) < TG_NW + 54 && Math.abs(p.y) < TG_NH + 54) return true;   /* 压到中间的根节点 */
+          for (let j = 0; j < i; j++) {
+            const q = pts[j];
+            if (Math.abs(p.x - q.x) < TG_NW + 6 && Math.abs(p.y - q.y) < TG_NH + 6) return true;
+          }
+        }
+        return false;
+      };
+      const attempt = (A, B) => {
+        const c = Math.max(36, Math.min(130, 0.45 * Math.min(A, B)));
+        const pts = ringPlace(order.length, A, B, c, 30);
+        return pts && !clash(pts) ? pts : null;
+      };
+      const size = z => [W / (2 * z) - TG_NW / 2, H / (2 * z) - TG_NH / 2];
+      let pts = null;
+      if (attempt(...size(0.2))) {
+        let lo = 0.2, hi = 1.3;
+        for (let i = 0; i < 16; i++) {
+          const mid = (lo + hi) / 2;
+          if (attempt(...size(mid))) lo = mid; else hi = mid;
+        }
+        pts = attempt(...size(lo * 0.96)) || attempt(...size(lo));
+      } else {
+        let A = TG_NW * 2, B = TG_NH * 2;      /* 邻居极多(上百台):一圈圈放大环直到放得下 */
+        for (let i = 0; i < 40 && !pts; i++, A *= 1.12, B *= 1.12) pts = attempt(A, B);
+      }
+      if (!pts) pts = order.map((_, i) => ({ x: (i % 12) * (TG_NW + 40), y: Math.floor(i / 12) * (TG_NH + 40) }));
+      const root = nodes.get(levels[0][0]);
+      root.x = root.y = 0;
+      order.forEach((key, i) => { nodes.get(key).x = pts[i].x; nodes.get(key).y = pts[i].y; });
+    }
+
     let x0 = 0;
+    const shift = (keys, dx) => keys.forEach(k2 => { nodes.get(k2).x += dx; });
     comps.forEach(levels => {
+      if (isStar(levels)) {
+        ringStar(levels, W, H);
+        const half = levels[1].reduce((m, key) => Math.max(m, Math.abs(nodes.get(key).x)), 0) + TG_NW / 2;
+        shift(levels[0].concat(levels[1]), x0 + half);
+        x0 += 2 * half + GAP;
+        return;
+      }
       const maxRows = Math.max(...levels.map(lv => Math.min(lv.length, MAXROWS)));
       let x = x0;
       levels.forEach(lv => {
@@ -2084,12 +2205,13 @@ async function viewTopology() {
           const n = nodes.get(key), c = Math.floor(i / MAXROWS);
           const cnt = Math.min(lv.length - c * MAXROWS, MAXROWS);
           n.x = x + c * COL + TG_NW / 2;
-          n.y = (i % MAXROWS + (maxRows - cnt) / 2) * ROW + TG_NH / 2;
+          n.y = (i % MAXROWS + (maxRows - cnt) / 2) * ROW + TG_NH / 2 - maxRows * ROW / 2;
         });
         x += Math.ceil(lv.length / MAXROWS) * COL;
       });
       x0 = x + GAP;
     });
+    lone.forEach((key, i) => { const n = nodes.get(key); n.x = x0 + i * COL + TG_NW / 2; n.y = TG_NH / 2; });
   }
 
   /* 端口名用缩写显示(完整名称在表格和详情里),对端端口是 MAC 的终端不标 */
@@ -2102,56 +2224,107 @@ async function viewTopology() {
       .replace(/^(Port-channel|PortChannel)/i, "Po");
   }
 
-  function edgeSvg(e) {
+  /* 每张卡片有四个可引出连线的侧边:r 右 / l 左 / t 上 / b 下。节点朝另一端方向的那一侧引出,
+     控制点沿该侧的外法线伸出,曲线始终在两张卡片之间的区域里 */
+  const TG_NORMAL = { r: [1, 0], l: [-1, 0], t: [0, -1], b: [0, 1] };
+  const tgSide = (n, ox, oy) => {
+    const dx = ox - n.x, dy = oy - n.y;
+    return Math.abs(dx) * TG_NH >= Math.abs(dy) * TG_NW ? (dx > 0 ? "r" : "l") : (dy > 0 ? "b" : "t");
+  };
+  const tgAnchor = (n, side, off) => side === "r" ? [n.x + TG_NW / 2, n.y + off]
+    : side === "l" ? [n.x - TG_NW / 2, n.y + off]
+    : side === "t" ? [n.x + off, n.y - TG_NH / 2] : [n.x + off, n.y + TG_NH / 2];
+
+  function edgeSvg(e, idx) {
     const A = nodes.get(e.a), B = nodes.get(e.b);
-    let sx, sy, dx, dy, la, lb, path;
-    if (e.horiz) {
-      sx = A.x + (e.fwd ? TG_NW / 2 : -TG_NW / 2); sy = A.y + e.aoff;
-      dx = B.x + (e.fwd ? -TG_NW / 2 : TG_NW / 2); dy = B.y + e.boff;
-      const bend = Math.max(34, Math.abs(dx - sx) / 2);
-      const c1x = sx + bend, c2x = dx - bend;
-      path = `M${sx} ${sy} C${c1x} ${sy}, ${c2x} ${dy}, ${dx} ${dy}`;
-      /* 引出线很多(≥5 条)的那一侧:标签沿线往外挪一点——几条线在那里已经散开,不会叠成一团 */
-      const at = t => {
-        const u = 1 - t;
-        return [u * u * u * sx + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * dx,
-                sy + (dy - sy) * (3 * t * t - 2 * t * t * t)];
-      };
-      let p = e.an >= 5 ? at(0.3) : [sx, sy];
-      la = { x: p[0] + (e.fwd ? 5 : -5), y: p[1] - 5, anchor: e.fwd ? "start" : "end" };
-      p = e.bn >= 5 ? at(0.7) : [dx, dy];
-      lb = { x: p[0] + (e.fwd ? -5 : 5), y: p[1] + 12, anchor: e.fwd ? "end" : "start" };
-    } else {                       /* 基本上下排列:底边 → 顶边 */
-      sx = A.x + e.aoff; sy = A.y + (e.down ? TG_NH / 2 : -TG_NH / 2);
-      dx = B.x + e.boff; dy = B.y + (e.down ? -TG_NH / 2 : TG_NH / 2);
-      const bend = Math.max(26, Math.abs(dy - sy) / 2);
-      path = `M${sx} ${sy} C${sx} ${sy + (e.down ? bend : -bend)}, ${dx} ${dy + (e.down ? -bend : bend)}, ${dx} ${dy}`;
-      la = { x: sx + 8, y: sy + (e.down ? 13 : -7), anchor: "start" };
-      lb = { x: dx + 8, y: dy + (e.down ? -7 : 13), anchor: "start" };
+    const na = TG_NORMAL[e.sa], nb = TG_NORMAL[e.sb];
+    const [sx, sy] = tgAnchor(A, e.sa, e.aoff), [dx, dy] = tgAnchor(B, e.sb, e.boff);
+    const aH = na[0] !== 0, bH = nb[0] !== 0;                 /* 本端 / 对端引出方向是不是横向 */
+    const spanX = Math.abs(dx - sx), spanY = Math.abs(dy - sy);
+    const ba = Math.max(aH ? 34 : 28, (aH ? spanX : spanY) / 2), bb = Math.max(bH ? 34 : 28, (bH ? spanX : spanY) / 2);
+    const c1x = sx + na[0] * ba, c1y = sy + na[1] * ba, c2x = dx + nb[0] * bb, c2y = dy + nb[1] * bb;
+    const path = `M${sx} ${sy} C${c1x} ${c1y}, ${c2x} ${c2y}, ${dx} ${dy}`;
+    const at = t => {
+      const u = 1 - t;
+      return [u * u * u * sx + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * dx,
+              u * u * u * sy + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * dy];
+    };
+    /* 这条线从别的卡片后面穿过的部分记下来,稍后在卡片上方补描(见 overSvg) */
+    const P0 = [sx, sy], P1 = [c1x, c1y], P2 = [c2x, c2y], P3 = [dx, dy];
+    const lerp = (p, q, t) => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+    const split = (p0, p1, p2, p3, t) => {
+      const q0 = lerp(p0, p1, t), q1 = lerp(p1, p2, t), q2 = lerp(p2, p3, t);
+      const r0 = lerp(q0, q1, t), r1 = lerp(q1, q2, t), s = lerp(r0, r1, t);
+      return [[p0, q0, r0, s], [s, r1, q2, p3]];
+    };
+    const blocked = (x, y) => overCards.some(n => n.key !== e.a && n.key !== e.b
+      && Math.abs(x - n.x) < TG_NW / 2 + 3 && Math.abs(y - n.y) < TG_NH / 2 + 3);
+    e.over = "";
+    for (let i = 0, run = -1; i <= 44; i++) {
+      const t = i / 44, occ = i < 44 && blocked(...at(t));
+      if (occ && run < 0) run = t;
+      else if (!occ && run >= 0) {
+        const t1 = Math.max(0, run - 0.02), t2 = Math.min(1, t + 0.02);
+        let seg = split(P0, P1, P2, P3, t1)[1];                  // 截取原曲线上 [t1, t2] 这一段
+        if (t2 < 1) seg = split(...seg, (t2 - t1) / (1 - t1))[0];
+        e.over += `M${seg[0][0]} ${seg[0][1]} C${seg[1][0]} ${seg[1][1]}, ${seg[2][0]} ${seg[2][1]}, ${seg[3][0]} ${seg[3][1]}`;
+        run = -1;
+      }
     }
-    /* 本端端口标在线的上方,对端端口标在下方;引出线 ≥5 条的那一侧默认不标,悬停时再显示 */
-    const label = (port, p, n) => port
-      ? `<text class="tg-lab${n >= 5 ? " busy" : ""}" x="${p.x}" y="${p.y}" text-anchor="${p.anchor}">${esc(tgClip(tgPort(port), 14))}</text>` : "";
-    return `<g class="tg-edge ${e.both ? "both" : "one"}" data-a="${esc(e.a)}" data-b="${esc(e.b)}">
-      <path class="tg-hit" d="${path}"/><path d="${path}"/>${label(e.pa, la, e.an)}${label(e.pb, lb, e.bn)}</g>`;
+    /* 从同一侧边引出的线太多(横向 ≥5 条、纵向 ≥4 条)时端口标签默认不标,悬停时再沿线显示 */
+    const busyA = e.an >= (aH ? 5 : 4), busyB = e.bn >= (bH ? 5 : 4), right = dx >= sx;
+    let la, lb;
+    if (busyA) { const p = at(0.3); la = { x: p[0] + (right ? 5 : -5), y: p[1] - 5, anchor: right ? "start" : "end" }; }
+    else if (e.sa === "r") la = { x: sx + 5, y: sy - 5, anchor: "start" };
+    else if (e.sa === "l") la = { x: sx - 5, y: sy - 5, anchor: "end" };
+    /* 纵向引出的几条线只隔十几像素,标签都写在右边会叠成一团:从右往左每条往外错开一级 */
+    else la = { x: sx + 7, y: sy + (e.sa === "t" ? -6 : 13) + (e.sa === "t" ? -11 : 11) * (e.an - 1 - (e.arow || 0)), anchor: "start" };
+    if (busyB) { const p = at(0.7); lb = { x: p[0] + (right ? -5 : 5), y: p[1] + 12, anchor: right ? "end" : "start" }; }
+    else if (e.sb === "l") lb = { x: dx - 5, y: dy + 12, anchor: "end" };
+    else if (e.sb === "r") lb = { x: dx + 5, y: dy + 12, anchor: "start" };
+    else lb = { x: dx + 7, y: dy + (e.sb === "t" ? -6 : 13) + (e.sb === "t" ? -11 : 11) * (e.bn - 1 - (e.brow || 0)), anchor: "start" };
+    /* 本端端口标在线的上方,对端端口标在下方 */
+    const label = (port, p, busy) => port
+      ? `<text class="tg-lab${busy ? " busy" : ""}" x="${p.x}" y="${p.y}" text-anchor="${p.anchor}">${esc(tgClip(tgPort(port), 14))}</text>` : "";
+    return `<g class="tg-edge ${e.both ? "both" : "one"}" data-a="${esc(e.a)}" data-b="${esc(e.b)}" data-e="${idx}">
+      <path class="tg-hit" d="${path}"/><path d="${path}"/>${label(e.pa, la, busyA)}${label(e.pb, lb, busyB)}</g>`;
   }
 
-  function nodeTitle(n) {
-    const d = n.data;
-    if (n.managed)
-      return `${n.name}\n${n.ip}${d.vendor_label ? " · " + d.vendor_label : ""}\n端口 up ${d.ports_up}/${d.ports_total} · LLDP 邻居 ${d.lldp_count} · MAC ${d.mac_count}\n` +
-        (d.last_collect_at ? (d.last_ok ? "采集成功 " : "采集失败 ") + fmtDT(d.last_collect_at) : "从未采集");
-    const kd = TOPO_KIND[n.kind] || TOPO_KIND.unknown, m = TOPO_MGMT[d.mgmt_source];
-    return `${n.name}\n${kd.text}${d.vendor_label ? " · " + d.vendor_label : ""}\n` +
-      (n.ip ? `管理地址 ${n.ip}${m ? "（" + m.text + "）" : ""}` : "未发现管理地址") +
-      (d.host_count ? `\n下挂终端 ${d.host_count} 台` : "");
+  /* 被别的卡片挡住的线段在卡片上方用细线补描一遍:不然线"消失"在一张卡片后面,看上去像是连到了它上面 */
+  function overSvg(e, idx) {
+    return e.over ? `<path class="tg-edge tg-seg ${e.both ? "both" : "one"}" data-a="${esc(e.a)}" data-b="${esc(e.b)}" data-e="${idx}" d="${e.over}"/>` : "";
+  }
+
+  /* 悬停提示用页面自己的样式(不用 SVG 的 <title>:浏览器原生提示在按下、拖动时会反复弹出收起) */
+  function nodeTip(n) {
+    const d = n.data, row = (k, v) => `<div class="tt-row"><span>${k}</span><b>${v}</b></div>`;
+    const kind = n.managed ? TOPO_KIND.managed : (TOPO_KIND[n.kind] || TOPO_KIND.unknown);
+    let html = `<div class="tt-ip">${esc(n.name)}<span class="tt-tag tg">${kind.text}</span></div>`
+      + row("管理地址", esc(n.ip || (n.managed ? "未配置" : "未发现")))
+      + row("厂商", esc(d.vendor_label || (n.managed ? "—" : "未知")));
+    if (n.managed) {
+      html += row("端口 up", `${d.ports_up} / ${d.ports_total}`) + row("LLDP 邻居", d.lldp_count)
+        + `<div class="tt-sep"></div>`
+        + row("最近采集", d.last_collect_at ? `${d.last_ok ? "成功" : "失败"} · ${fmtDT(d.last_collect_at)}` : "从未采集");
+    } else {
+      html += row("类型依据", esc(TOPO_KIND_SRC[d.kind_source] || "—"));
+      if (d.host_count) html += row("下挂终端", `${d.host_count} 台`);
+      const canAdopt = d.vendor_supported && d.kind !== "endpoint";
+      html += `<div class="tt-sep"></div><div class="tt-hint">点击查看详情${canAdopt ? "或加入管理" : ""}</div>`;
+    }
+    return html;
+  }
+  function edgeTip(e) {
+    const A = nodes.get(e.a), B = nodes.get(e.b), port = p => `<span class="mono" style="color:var(--cyan)">${esc(p || "—")}</span>`;
+    return `<div style="font-weight:600">${esc(A.name)} ${port(e.pa)} <span style="color:var(--muted)">→</span> ${esc(B.name)} ${port(e.pb)}</div>
+      <div class="tt-row"><span>连线</span><b>${e.both ? "两端互见" : "仅 " + esc(A.name) + " 上报"}</b></div>
+      <div class="tt-sep"></div><div class="tt-hint">悬停节点可高亮它的全部连线</div>`;
   }
 
   function nodeSvg(n) {
     const cls = n.managed ? "managed" : (n.kind === "switch" ? "unmanaged" : n.kind);
     return `<g class="tg-node ${cls}" data-key="${esc(n.key)}"
         transform="translate(${n.x - TG_NW / 2},${n.y - TG_NH / 2})">
-      <title>${esc(nodeTitle(n))}</title>
       <rect width="${TG_NW}" height="${TG_NH}" rx="11"/>
       <rect class="tg-stripe" x="0" y="13" width="4" height="${TG_NH - 26}" rx="2"/>
       <text class="tg-name" x="14" y="22">${esc(tgClip(n.name, 22))}</text>
@@ -2160,18 +2333,18 @@ async function viewTopology() {
     </g>`;
   }
 
-  /* 连线从节点的哪一侧出、落到哪一侧:同一侧的多条线按「另一端的高低」排序后,
+  /* 每条连线从节点的哪一侧出、落到哪一侧:同一侧的多条线按「另一端的高低」排序后,
      在卡片侧边上均匀错开——同一对节点间的多条链路(堆叠线、聚合成员口)因此并排分开 */
   function drawEdges() {
+    overCards = [...nodes.values()];
     const groups = {};
     const put = (gk, which, e) => { (groups[gk] = groups[gk] || []).push([which, e]); };
     edges.forEach(e => {
       const A = nodes.get(e.a), B = nodes.get(e.b);
-      e.horiz = Math.abs(B.x - A.x) >= TG_NW * 0.9;
-      e.fwd = e.horiz && A.x < B.x;
-      e.down = !e.horiz && A.y <= B.y;
-      put(e.a + "|" + (e.horiz ? (e.fwd ? "r" : "l") : (e.down ? "b" : "t")), "a", e);
-      put(e.b + "|" + (e.horiz ? (e.fwd ? "l" : "r") : (e.down ? "t" : "b")), "b", e);
+      e.sa = tgSide(A, B.x, B.y);
+      e.sb = tgSide(B, A.x, A.y);
+      put(e.a + "|" + e.sa, "a", e);
+      put(e.b + "|" + e.sb, "b", e);
     });
     Object.keys(groups).forEach(gk => {
       const list = groups[gk], vertical = gk.endsWith("|t") || gk.endsWith("|b");
@@ -2182,9 +2355,12 @@ async function viewTopology() {
         const e = it[1];
         e[it[0] + "n"] = list.length;
         e[it[0] + "off"] = (i - (list.length - 1) / 2) * step;
+        e[it[0] + "row"] = i;          // 在这一侧里从左数第几条
       });
     });
     gE.innerHTML = edges.map(edgeSvg).join("");
+    gO.innerHTML = edges.map(overSvg).join("");
+    if (hoverKey) setDim(hoverKey);     /* 连线是整组重建的:把悬停高亮 / 淡出状态补回去 */
   }
   function draw() {
     drawEdges();
@@ -2197,6 +2373,7 @@ async function viewTopology() {
     if (z) z.textContent = Math.round(k * 100) + "%";
   }
   function fit() {
+    viewTouched = false;
     const box = wrap.getBoundingClientRect();
     if (!nodes.size) { k = 1; tx = box.width / 2; ty = box.height / 2; apply(); return; }
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
@@ -2215,12 +2392,18 @@ async function viewTopology() {
     if (cy === undefined) cy = box.height / 2;
     const nk = Math.max(0.15, Math.min(3, k * f));
     tx = cx - (cx - tx) * (nk / k); ty = cy - (cy - ty) * (nk / k); k = nk;
+    viewTouched = true;
+    tipOff();
     apply();
   }
 
-  /* 窗口大小变化后重新适应;页面切走后(svg 已不在文档里)自行解除监听 */
+  /* 窗口大小变化:没手动平移 / 缩放过就重新排布并适应窗口;已经调整过视角的保持原样。
+     页面切走后(svg 已不在文档里)自行解除监听 */
   const onResize = () => {
     if (!document.body.contains(svg)) { window.removeEventListener("resize", onResize); return; }
+    if (viewTouched) return;
+    layout();
+    draw();
     fit();
   };
   window.addEventListener("resize", onResize);
@@ -2231,8 +2414,14 @@ async function viewTopology() {
     zoomAt(Math.exp(-e.deltaY * 0.0016), e.clientX - r.left, e.clientY - r.top);
   }, { passive: false });
 
+  /* 悬停提示:停在节点 / 连线上稍作停留才出现,跟着鼠标走;按下、拖动、缩放、打开弹窗时立即收起 */
+  let tipTimer = 0, pt = { x: 0, y: 0 }, tipHtml = "";
+  function tipOff() { clearTimeout(tipTimer); tipTimer = 0; tipHtml = ""; hideTooltip(); }
+
   /* 指针:按在节点上 = 拖动节点(没拖动就是点击),按在空白处 = 平移画布 */
   svg.addEventListener("pointerdown", e => {
+    if (e.button !== 0) return;          /* 只响应左键:右键菜单、中键滚动不触发拖动 */
+    tipOff();
     const g = e.target.closest(".tg-node");
     drag = { x0: e.clientX, y0: e.clientY, tx0: tx, ty0: ty, moved: false,
       el: g, node: g ? nodes.get(g.dataset.key) : null, nx0: 0, ny0: 0 };
@@ -2244,6 +2433,7 @@ async function viewTopology() {
     if (!drag) { highlight(e); return; }
     const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
     if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.moved) viewTouched = true;
     if (drag.node) {
       drag.node.x = drag.nx0 + dx / k; drag.node.y = drag.ny0 + dy / k;
       drag.el.setAttribute("transform", `translate(${drag.node.x - TG_NW / 2},${drag.node.y - TG_NH / 2})`);
@@ -2251,34 +2441,58 @@ async function viewTopology() {
     } else { tx = drag.tx0 + dx; ty = drag.ty0 + dy; apply(); }
   });
   const endDrag = () => { drag = null; svg.classList.remove("panning"); };
-  svg.addEventListener("pointerup", e => {
+  svg.addEventListener("pointerup", () => {
     const d = drag;
     endDrag();
-    if (d && d.node && !d.moved) openNode(d.node);
+    if (d && d.node && !d.moved) {
+      hoverKey = "";                     /* 弹窗盖住画布:先还原高亮,免得关闭弹窗后还停在旧状态 */
+      setDim("");
+      openNode(d.node);
+    }
   });
   svg.addEventListener("pointercancel", endDrag);
   svg.addEventListener("pointerleave", () => {
-    if (!drag) { hoverKey = ""; setDim(""); }
+    if (!drag) { hoverKey = ""; tipOff(); setDim(""); }
   });
 
-  /* 悬停节点:它与直接相连的节点、连线保持高亮(并显示被隐藏的端口标签),其余淡出 */
+  /* 悬停节点:它与直接相连的节点、连线保持高亮(并显示被隐藏的端口标签),其余淡出;
+     悬停连线:只亮这一条和它的两端 */
   function setDim(key) {
-    const near = new Set([key]);
-    if (key) $$(".tg-edge", svg).forEach(el => {
+    const near = new Set(), edgeNo = key && key[0] === "e" ? key.slice(1) : "";
+    if (edgeNo) { const e = edges[+edgeNo]; if (e) { near.add(e.a); near.add(e.b); } else key = ""; }
+    else if (key) $$(".tg-edge", svg).forEach(el => {
       if (el.dataset.a === key || el.dataset.b === key) { near.add(el.dataset.a); near.add(el.dataset.b); }
     });
     $$(".tg-node, .tg-edge", svg).forEach(el => {
       const isEdge = el.classList.contains("tg-edge");
-      const on = !key || (isEdge ? el.dataset.a === key || el.dataset.b === key : near.has(el.dataset.key));
+      const on = !key || (isEdge ? (edgeNo ? el.dataset.e === edgeNo : el.dataset.a === key || el.dataset.b === key)
+                                 : near.has(el.dataset.key));
       el.classList.toggle("tg-off", !on);
       el.classList.toggle("tg-on", !!key && isEdge && on);
     });
   }
   function highlight(e) {
-    const g = e.target.closest(".tg-node"), key = g ? g.dataset.key : "";
-    if (key === hoverKey) return;
+    const g = e.target.closest(".tg-node"), eg = g ? null : e.target.closest(".tg-edge");
+    const key = g ? g.dataset.key : eg ? "e" + eg.dataset.e : "";
+    pt = { x: e.clientX, y: e.clientY };
+    if (key === hoverKey) {
+      if (tipHtml) showTooltip(pt.x, pt.y, tipHtml);
+      return;
+    }
     hoverKey = key;
     setDim(key);
+    clearTimeout(tipTimer);
+    hideTooltip();
+    tipHtml = "";
+    if (!key) return;
+    const html = g ? nodeTip(nodes.get(key)) : edgeTip(edges[+eg.dataset.e]);
+    tipTimer = setTimeout(() => { tipHtml = html; showTooltip(pt.x, pt.y, html); }, 420);
+  }
+
+  function hint() {
+    const hidden = showEndpoints ? 0 : (topo.unmanaged || []).filter(u => u.kind === "endpoint").length;
+    $(".topo-tip", wrap).textContent = (hidden ? `已隐藏 ${hidden} 台终端 · ` : "")
+      + "拖动空白处平移 · 滚轮缩放 · 可拖动节点调整位置 · 点击节点看详情";
   }
 
   function message() {
@@ -2410,6 +2624,7 @@ async function viewTopology() {
     draw();
     fit();
     message();
+    hint();
     renderTable();
   }
 
@@ -2891,7 +3106,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.15.0"],
+      ["版本", "v1.15.1"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
