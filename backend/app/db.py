@@ -158,6 +158,15 @@ def _migrate_legacy(engine) -> None:
         cols = {c["name"] for c in insp.get_columns("ip_records")}
         if "extra" not in cols:
             stmts.append("ALTER TABLE ip_records ADD COLUMN extra TEXT")
+    if "lldp_neighbors" in tables:
+        # v1.15.0:LLDP 详细信息(管理地址 / Chassis / 能力集 / 系统描述)
+        cols = {c["name"] for c in insp.get_columns("lldp_neighbors")}
+        for name, typ in (("neighbor_chassis", "VARCHAR(32)"),
+                          ("neighbor_mgmt", "VARCHAR(64)"),
+                          ("neighbor_caps", "VARCHAR(128)"),
+                          ("neighbor_desc", "VARCHAR(255)")):
+            if name not in cols:
+                stmts.append("ALTER TABLE lldp_neighbors ADD COLUMN {} {}".format(name, typ))
     if not stmts:
         return
     with engine.begin() as conn:

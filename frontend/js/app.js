@@ -257,6 +257,7 @@ async function routeApp(hash) {
   if (hash === "#/app/dashboard") return viewDashboard();
   if (hash === "#/app/subnets") return viewSubnets();
   if (hash === "#/app/switches") return viewSwitches();
+  if (hash === "#/app/topology") return viewTopology();
   if (hash === "#/app/governance") return viewGovernance();
   if (hash === "#/app/hosts") return viewHosts();
   if (hash === "#/app/reports") return viewReports();
@@ -382,7 +383,7 @@ function viewLogin() {
     <div class="field"><label>密码</label><input class="input" id="lg-pass" type="password" placeholder="请输入密码" autocomplete="current-password"></div>
     <button class="btn btn-primary" id="lg-btn" style="width:100%;margin-top:8px;padding:12px">登 录</button>
     <div class="auth-tip">初始账号：admin ／ Admin@123（首次登录强制修改密码）</div>
-    <div class="auth-foot">Nebula IPAM v1.5 · 端口接线表 · 全局搜索 · CSV 导入</div>
+    <div class="auth-foot">Nebula IPAM v1.15 · 网络拓扑 · 端口接线表 · 全局搜索 · CSV 导入</div>
   `);
 
   const doLogin = async () => {
@@ -456,6 +457,7 @@ function buildShell(active) {
   const navItems = [
     { id: "dashboard", href: "#/app/dashboard", label: "仪表盘", icon: ICONS.dash },
     { id: "switches", href: "#/app/switches", label: "交换机管理", icon: ICONS.switch },
+    { id: "topology", href: "#/app/topology", label: "网络拓扑", icon: ICONS.node },
     { id: "subnets", href: "#/app/subnets", label: "子网管理", icon: ICONS.grid },
     { id: "governance", href: "#/app/governance", label: "数据治理", icon: ICONS.doc },
     { id: "hosts", href: "#/app/hosts", label: "主机监控", icon: ICONS.wifi },
@@ -1819,7 +1821,7 @@ const VENDOR_TEXT = { huawei: "华为", h3c: "H3C", cisco: "思科" };
 
 async function viewSwitches() {
   const page = buildShell("switches");
-  page.innerHTML = pageHead("交换机管理", "通过 SSH 执行 display arp / show ip arp 采集 MAC 与 VLAN",
+  page.innerHTML = pageHead("交换机管理", "通过 SSH 采集 ARP 表、MAC 地址表、LLDP 邻居与端口状态",
     `<button class="btn btn-ghost" id="btn-collect-all">⟳ 全部采集</button>
      <button class="btn btn-primary" id="btn-add-sw">＋ 添加交换机</button>`)
     + `<div class="card"></div>`;
@@ -1868,9 +1870,14 @@ async function viewSwitches() {
         <div class="empty"><div class="empty-icon">▦</div><p>还没有交换机，点击「添加交换机」接入网内设备<br>支持华为 / H3C / 思科，需开启 SSH 管理账号</p>
         <button class="btn btn-primary" onclick="document.getElementById('btn-add-sw').click()">＋ 添加交换机</button></div></td></tr>`;
 
-    page.querySelector(".card").innerHTML = `<div class="table-wrap"><table class="table">
+    page.querySelector(".card").innerHTML = `<div id="topo-hint"></div><div class="table-wrap"><table class="table">
       <thead><tr><th>名称</th><th>管理地址</th><th>厂商</th><th>SSH 用户</th><th>状态</th><th>最近采集</th><th>ARP 条目</th><th style="width:230px">操作</th></tr></thead>
       <tbody>${rows}</tbody></table></div>`;
+    /* LLDP 发现了还没纳入管理的交换机 → 提示去拓扑页查看 */
+    api("/api/topology", { silent: true }).then(t => {
+      const n = ((t.counts || {}).unmanaged_switches) || 0, hint = $("#topo-hint");
+      if (n && hint) hint.innerHTML = `<a href="#/app/topology">LLDP 发现 <b>${n}</b> 台尚未纳管的交换机 / 路由器 · 查看网络拓扑 →</a>`;
+    }).catch(() => { /* 拓扑接口不可用时不必提示 */ });
 
     $$(".act-collect", page).forEach(b => b.onclick = async () => {
       b.disabled = true; b.textContent = "采集中…";
@@ -1897,17 +1904,530 @@ async function viewSwitches() {
   }
 }
 
-function openSwitchModal(item, onSaved) {
+/* ============================================================
+ * 视图：网络拓扑
+ * 根据 LLDP 邻居还原「已纳管交换机 / 未纳管邻居」及其连线。邻居的管理地址、
+ * 下挂终端由后端用 ARP 表、MAC 地址表关联好(/api/topology),这里只负责画图。
+ * 手写 SVG:分层布局 + 拖动平移 + 滚轮缩放 + 节点可拖动,无外部图形库。
+ * ============================================================ */
+const TOPO_KIND = {
+  managed: { text: "已纳管交换机", cls: "ok" },
+  switch: { text: "交换机 / 路由器", short: "交换机", cls: "violet" },
+  ap: { text: "无线 AP", short: "AP", cls: "warn" },
+  endpoint: { text: "终端", short: "终端", cls: "neu" },
+  unknown: { text: "未知", short: "未知", cls: "neu" },
+};
+const TOPO_KIND_SRC = {
+  caps: "按 LLDP 能力集判断", portid: "按对端端口形态推断", macs: "按端口下的 MAC 数量推测",
+};
+const TOPO_MGMT = {
+  lldp: { text: "LLDP", cls: "ok", tip: "邻居通过 LLDP 报出的管理地址" },
+  arp: { text: "ARP", cls: "info", tip: "LLDP 未报管理地址；用 Chassis MAC 在 ARP 表里匹配到" },
+  inferred: { text: "推断", cls: "warn", tip: "与 Chassis MAC 同前缀、只差几位且就学在该端口上的 MAC 所对应的 ARP 地址" },
+};
+const TG_NW = 178, TG_NH = 66;   /* 拓扑节点卡片尺寸(SVG 坐标) */
+
+/* 按显示宽度截断:中文按 2 个字符宽度计 */
+function tgClip(s, max) {
+  s = String(s == null ? "" : s);
+  let used = 0, out = "";
+  for (const ch of s) {
+    used += ch.charCodeAt(0) > 255 ? 2 : 1;
+    if (used > max) return out.slice(0, -1) + "…";
+    out += ch;
+  }
+  return out;
+}
+
+/* 拓扑页 / 端口视图里的 IP → 所属子网网格并高亮 */
+async function jumpToIp(ip) {
+  try {
+    const s = await api("/api/search?q=" + encodeURIComponent(ip));
+    const hit = (s.items || []).find(i => i.ip === ip);
+    if (hit && hit.subnet) {
+      _pendingHighlight = ip;
+      closeModal();
+      location.hash = "#/app/subnet/" + hit.subnet.id;
+    } else toast("该 IP 不在任何已登记子网内", "error");
+  } catch (e) { /* toast 已弹 */ }
+}
+
+async function viewTopology() {
+  const page = buildShell("topology");
+  page.innerHTML = pageHead("网络拓扑",
+      "根据 LLDP 邻居还原交换机之间的连线；邻居的管理地址、下挂终端由 ARP 表与 MAC 地址表自动关联",
+      `<button class="btn btn-ghost" id="topo-refresh">⟳ 刷新</button>`)
+    + `<div class="topo-summary" id="topo-kpis"></div>
+       <div class="card">
+        <div class="topo-bar">
+          <div class="legend">
+            <span><i class="tg-key managed"></i>已纳管交换机</span>
+            <span><i class="tg-key unmanaged"></i>未纳管交换机</span>
+            <span><i class="tg-key endpoint"></i>终端 / AP</span>
+            <span><i class="tg-line both"></i>两端互见</span>
+            <span><i class="tg-line one"></i>仅单侧上报</span>
+          </div>
+          <div class="topo-ctl">
+            <button class="btn btn-sm btn-ghost" id="topo-fit" title="缩放到全部节点可见">⤢ 适应窗口</button>
+            <button class="btn btn-sm btn-ghost" id="topo-zoom-out" title="缩小">－</button>
+            <span class="mono topo-zoom" id="topo-zoom">100%</span>
+            <button class="btn btn-sm btn-ghost" id="topo-zoom-in" title="放大">＋</button>
+          </div>
+        </div>
+        <div class="topo-wrap" id="topo-wrap">
+          <svg id="topo-svg" xmlns="http://www.w3.org/2000/svg"><g id="topo-root">
+            <g id="tg-edges"></g><g id="tg-nodes"></g></g></svg>
+          <div class="topo-tip">拖动空白处平移 · 滚轮缩放 · 可拖动节点调整位置 · 点击节点看详情</div>
+          <div class="topo-msg hidden" id="topo-msg"></div>
+        </div>
+       </div>
+       <div class="card">
+        <div class="topo-list-head">
+          <h3>发现的未纳管设备 <span class="badge neu" id="topo-unmanaged-n">0</span></h3>
+          <div class="topo-filters">
+            <select class="input" id="topo-kind">
+              <option value="">全部类型</option><option value="switch">交换机 / 路由器</option>
+              <option value="ap">无线 AP</option><option value="endpoint">终端</option>
+            </select>
+            <input class="input" id="topo-q" placeholder="搜索名称 / 地址 / MAC…" autocomplete="off">
+          </div>
+        </div>
+        <div id="topo-table"></div>
+       </div>`;
+  const svg = $("#topo-svg"), root = $("#topo-root"), gE = $("#tg-edges"), gN = $("#tg-nodes"),
+      wrap = $("#topo-wrap");
+  let topo = null, nodes = new Map(), edges = [];
+  let k = 1, tx = 0, ty = 0, drag = null, hoverKey = "";
+
+  $("#topo-refresh").onclick = load;
+  $("#topo-kind").onchange = renderTable;
+  $("#topo-q").oninput = debounce(renderTable, 150);
+  $("#topo-fit").onclick = () => fit();
+  $("#topo-zoom-in").onclick = () => zoomAt(1.25);
+  $("#topo-zoom-out").onclick = () => zoomAt(0.8);
+
+  function build() {
+    nodes = new Map();
+    (topo.managed || []).forEach(m => nodes.set("m:" + m.id, {
+      key: "m:" + m.id, managed: true, name: m.name, ip: m.ip || "", kind: "managed",
+      sub: [m.vendor_label, `${m.ports_up}/${m.ports_total} 口 up`].filter(Boolean).join(" · "),
+      x: 0, y: 0, deg: 0, data: m }));
+    (topo.unmanaged || []).forEach(u => nodes.set(u.key, {
+      key: u.key, managed: false, name: u.display_name || u.name, ip: u.mgmt || "", kind: u.kind,
+      sub: [u.vendor_label || "厂商未知", (TOPO_KIND[u.kind] || {}).short,
+            u.host_count ? `下挂 ${u.host_count} 台` : ""].filter(Boolean).join(" · "),
+      x: 0, y: 0, deg: 0, data: u }));
+    const keyOf = r => r.type === "managed" ? "m:" + r.id : r.key;
+    edges = (topo.edges || []).map(e => ({ a: keyOf(e.src), b: keyOf(e.dst), pa: e.src_port || "",
+      pb: e.dst_port || "", both: !!e.both_ways }))
+      .filter(e => nodes.has(e.a) && nodes.has(e.b));
+  }
+
+  /* 分层布局:每个连通分量从「连线最多的已纳管交换机」出发按 BFS 分层,自左向右排列;
+     同一层的节点太多时折成几列,星型拓扑不会被拉成一条长竖线。每列放几个节点
+     (3~9)按画布的宽高比挑——选一个放进去之后缩放最大的 */
+  function layout() {
+    const adj = new Map([...nodes.keys()].map(k2 => [k2, new Set()]));
+    edges.forEach(e => { adj.get(e.a).add(e.b); adj.get(e.b).add(e.a); });
+    nodes.forEach(n => { n.deg = adj.get(n.key).size; });
+    const COL = TG_NW + 104, ROW = TG_NH + 40, GAP = 40, seen = new Set(), comps = [];
+    for (;;) {
+      let start = null;
+      nodes.forEach(n => {
+        if (seen.has(n.key)) return;
+        if (!start || n.managed > start.managed || (n.managed === start.managed && n.deg > start.deg)) start = n;
+      });
+      if (!start) break;
+      const levels = [[start.key]], dist = new Map([[start.key, 0]]);
+      for (let li = 0; li < levels.length; li++) {
+        const next = [];
+        levels[li].forEach(key => adj.get(key).forEach(nb => {
+          if (!dist.has(nb)) { dist.set(nb, li + 1); next.push(nb); }
+        }));
+        if (next.length) levels.push(next);
+      }
+      levels.forEach(lv => lv.forEach(key => seen.add(key)));
+      /* 两遍重心排序:相连的节点尽量排在相近的行,减少连线交叉 */
+      const pos = new Map();
+      const remember = () => levels.forEach(lv => lv.forEach((key, i) => pos.set(key, i)));
+      const bary = (key, lv) => {
+        const ps = lv.filter(p => adj.get(key).has(p)).map(p => pos.get(p));
+        return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : pos.get(key);
+      };
+      remember();
+      for (let pass = 0; pass < 2 && levels.length > 1; pass++) {
+        for (let li = 1; li < levels.length; li++)
+          levels[li].sort((a, b) => bary(a, levels[li - 1]) - bary(b, levels[li - 1]));
+        for (let li = levels.length - 2; li >= 1; li--)
+          levels[li].sort((a, b) => bary(a, levels[li + 1]) - bary(b, levels[li + 1]));
+        remember();
+      }
+      comps.push(levels);
+    }
+    const box = wrap.getBoundingClientRect();
+    const W = Math.max(320, box.width - 70), H = Math.max(240, box.height - 60);
+    const colsOf = r => comps.reduce((s, lvs) => s + lvs.reduce((a, lv) => a + Math.ceil(lv.length / r), 0), 0);
+    const rowsOf = r => comps.reduce((m, lvs) => Math.max(m, ...lvs.map(lv => Math.min(lv.length, r))), 1);
+    const extent = (n, size, gap) => Math.max(size, (n - 1) * gap + size);   /* n 列 / 行占的总长 */
+    let MAXROWS = 6, best = 0;
+    for (let r = 3; r <= 9; r++) {
+      const z = Math.min(W / (extent(colsOf(r), TG_NW, COL) + (comps.length - 1) * GAP),
+                         H / extent(rowsOf(r), TG_NH, ROW));
+      if (z > best + 1e-6) { best = z; MAXROWS = r; }
+    }
+    let x0 = 0;
+    comps.forEach(levels => {
+      const maxRows = Math.max(...levels.map(lv => Math.min(lv.length, MAXROWS)));
+      let x = x0;
+      levels.forEach(lv => {
+        lv.forEach((key, i) => {
+          const n = nodes.get(key), c = Math.floor(i / MAXROWS);
+          const cnt = Math.min(lv.length - c * MAXROWS, MAXROWS);
+          n.x = x + c * COL + TG_NW / 2;
+          n.y = (i % MAXROWS + (maxRows - cnt) / 2) * ROW + TG_NH / 2;
+        });
+        x += Math.ceil(lv.length / MAXROWS) * COL;
+      });
+      x0 = x + GAP;
+    });
+  }
+
+  /* 端口名用缩写显示(完整名称在表格和详情里),对端端口是 MAC 的终端不标 */
+  function tgPort(p) {
+    const s = String(p || "");
+    if (/^[0-9a-f]{4}[-.]?[0-9a-f]{4}[-.]?[0-9a-f]{4}$/i.test(s)) return "";
+    return s.replace(/^(Ten-GigabitEthernet|TenGigabitEthernet|XGigabitEthernet)/i, "XGE")
+      .replace(/^GigabitEthernet/i, "GE").replace(/^FastEthernet/i, "FE").replace(/^Ethernet/i, "Eth")
+      .replace(/^(Bridge-Aggregation|Route-Aggregation)/i, m => m.toUpperCase().startsWith("B") ? "BAGG" : "RAGG")
+      .replace(/^(Port-channel|PortChannel)/i, "Po");
+  }
+
+  function edgeSvg(e) {
+    const A = nodes.get(e.a), B = nodes.get(e.b);
+    let sx, sy, dx, dy, la, lb, path;
+    if (e.horiz) {
+      sx = A.x + (e.fwd ? TG_NW / 2 : -TG_NW / 2); sy = A.y + e.aoff;
+      dx = B.x + (e.fwd ? -TG_NW / 2 : TG_NW / 2); dy = B.y + e.boff;
+      const bend = Math.max(34, Math.abs(dx - sx) / 2);
+      const c1x = sx + bend, c2x = dx - bend;
+      path = `M${sx} ${sy} C${c1x} ${sy}, ${c2x} ${dy}, ${dx} ${dy}`;
+      /* 引出线很多(≥5 条)的那一侧:标签沿线往外挪一点——几条线在那里已经散开,不会叠成一团 */
+      const at = t => {
+        const u = 1 - t;
+        return [u * u * u * sx + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * dx,
+                sy + (dy - sy) * (3 * t * t - 2 * t * t * t)];
+      };
+      let p = e.an >= 5 ? at(0.3) : [sx, sy];
+      la = { x: p[0] + (e.fwd ? 5 : -5), y: p[1] - 5, anchor: e.fwd ? "start" : "end" };
+      p = e.bn >= 5 ? at(0.7) : [dx, dy];
+      lb = { x: p[0] + (e.fwd ? -5 : 5), y: p[1] + 12, anchor: e.fwd ? "end" : "start" };
+    } else {                       /* 基本上下排列:底边 → 顶边 */
+      sx = A.x + e.aoff; sy = A.y + (e.down ? TG_NH / 2 : -TG_NH / 2);
+      dx = B.x + e.boff; dy = B.y + (e.down ? -TG_NH / 2 : TG_NH / 2);
+      const bend = Math.max(26, Math.abs(dy - sy) / 2);
+      path = `M${sx} ${sy} C${sx} ${sy + (e.down ? bend : -bend)}, ${dx} ${dy + (e.down ? -bend : bend)}, ${dx} ${dy}`;
+      la = { x: sx + 8, y: sy + (e.down ? 13 : -7), anchor: "start" };
+      lb = { x: dx + 8, y: dy + (e.down ? -7 : 13), anchor: "start" };
+    }
+    /* 本端端口标在线的上方,对端端口标在下方;引出线 ≥5 条的那一侧默认不标,悬停时再显示 */
+    const label = (port, p, n) => port
+      ? `<text class="tg-lab${n >= 5 ? " busy" : ""}" x="${p.x}" y="${p.y}" text-anchor="${p.anchor}">${esc(tgClip(tgPort(port), 14))}</text>` : "";
+    return `<g class="tg-edge ${e.both ? "both" : "one"}" data-a="${esc(e.a)}" data-b="${esc(e.b)}">
+      <path class="tg-hit" d="${path}"/><path d="${path}"/>${label(e.pa, la, e.an)}${label(e.pb, lb, e.bn)}</g>`;
+  }
+
+  function nodeTitle(n) {
+    const d = n.data;
+    if (n.managed)
+      return `${n.name}\n${n.ip}${d.vendor_label ? " · " + d.vendor_label : ""}\n端口 up ${d.ports_up}/${d.ports_total} · LLDP 邻居 ${d.lldp_count} · MAC ${d.mac_count}\n` +
+        (d.last_collect_at ? (d.last_ok ? "采集成功 " : "采集失败 ") + fmtDT(d.last_collect_at) : "从未采集");
+    const kd = TOPO_KIND[n.kind] || TOPO_KIND.unknown, m = TOPO_MGMT[d.mgmt_source];
+    return `${n.name}\n${kd.text}${d.vendor_label ? " · " + d.vendor_label : ""}\n` +
+      (n.ip ? `管理地址 ${n.ip}${m ? "（" + m.text + "）" : ""}` : "未发现管理地址") +
+      (d.host_count ? `\n下挂终端 ${d.host_count} 台` : "");
+  }
+
+  function nodeSvg(n) {
+    const cls = n.managed ? "managed" : (n.kind === "switch" ? "unmanaged" : n.kind);
+    return `<g class="tg-node ${cls}" data-key="${esc(n.key)}"
+        transform="translate(${n.x - TG_NW / 2},${n.y - TG_NH / 2})">
+      <title>${esc(nodeTitle(n))}</title>
+      <rect width="${TG_NW}" height="${TG_NH}" rx="11"/>
+      <rect class="tg-stripe" x="0" y="13" width="4" height="${TG_NH - 26}" rx="2"/>
+      <text class="tg-name" x="14" y="22">${esc(tgClip(n.name, 22))}</text>
+      <text class="tg-sub" x="14" y="39">${esc(tgClip(n.sub, 25))}</text>
+      <text class="tg-ip" x="14" y="55">${esc(tgClip(n.ip || (n.managed ? "未配置地址" : "未发现管理地址"), 25))}</text>
+    </g>`;
+  }
+
+  /* 连线从节点的哪一侧出、落到哪一侧:同一侧的多条线按「另一端的高低」排序后,
+     在卡片侧边上均匀错开——同一对节点间的多条链路(堆叠线、聚合成员口)因此并排分开 */
+  function drawEdges() {
+    const groups = {};
+    const put = (gk, which, e) => { (groups[gk] = groups[gk] || []).push([which, e]); };
+    edges.forEach(e => {
+      const A = nodes.get(e.a), B = nodes.get(e.b);
+      e.horiz = Math.abs(B.x - A.x) >= TG_NW * 0.9;
+      e.fwd = e.horiz && A.x < B.x;
+      e.down = !e.horiz && A.y <= B.y;
+      put(e.a + "|" + (e.horiz ? (e.fwd ? "r" : "l") : (e.down ? "b" : "t")), "a", e);
+      put(e.b + "|" + (e.horiz ? (e.fwd ? "l" : "r") : (e.down ? "t" : "b")), "b", e);
+    });
+    Object.keys(groups).forEach(gk => {
+      const list = groups[gk], vertical = gk.endsWith("|t") || gk.endsWith("|b");
+      const other = it => nodes.get(it[0] === "a" ? it[1].b : it[1].a);
+      list.sort((x, y) => (vertical ? other(x).x - other(y).x : other(x).y - other(y).y));
+      const step = Math.min(15, 52 / list.length);
+      list.forEach((it, i) => {
+        const e = it[1];
+        e[it[0] + "n"] = list.length;
+        e[it[0] + "off"] = (i - (list.length - 1) / 2) * step;
+      });
+    });
+    gE.innerHTML = edges.map(edgeSvg).join("");
+  }
+  function draw() {
+    drawEdges();
+    gN.innerHTML = [...nodes.values()].map(nodeSvg).join("");
+  }
+
+  function apply() {
+    root.setAttribute("transform", `translate(${tx} ${ty}) scale(${k})`);
+    const z = $("#topo-zoom");
+    if (z) z.textContent = Math.round(k * 100) + "%";
+  }
+  function fit() {
+    const box = wrap.getBoundingClientRect();
+    if (!nodes.size) { k = 1; tx = box.width / 2; ty = box.height / 2; apply(); return; }
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    nodes.forEach(n => {
+      x1 = Math.min(x1, n.x - TG_NW / 2); x2 = Math.max(x2, n.x + TG_NW / 2);
+      y1 = Math.min(y1, n.y - TG_NH / 2); y2 = Math.max(y2, n.y + TG_NH / 2);
+    });
+    k = Math.max(0.2, Math.min(1.3, (box.width - 70) / (x2 - x1), (box.height - 60) / (y2 - y1)));
+    tx = (box.width - (x2 - x1) * k) / 2 - x1 * k;
+    ty = (box.height - (y2 - y1) * k) / 2 - y1 * k;
+    apply();
+  }
+  function zoomAt(f, cx, cy) {
+    const box = wrap.getBoundingClientRect();
+    if (cx === undefined) cx = box.width / 2;
+    if (cy === undefined) cy = box.height / 2;
+    const nk = Math.max(0.15, Math.min(3, k * f));
+    tx = cx - (cx - tx) * (nk / k); ty = cy - (cy - ty) * (nk / k); k = nk;
+    apply();
+  }
+
+  /* 窗口大小变化后重新适应;页面切走后(svg 已不在文档里)自行解除监听 */
+  const onResize = () => {
+    if (!document.body.contains(svg)) { window.removeEventListener("resize", onResize); return; }
+    fit();
+  };
+  window.addEventListener("resize", onResize);
+
+  svg.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = svg.getBoundingClientRect();
+    zoomAt(Math.exp(-e.deltaY * 0.0016), e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+
+  /* 指针:按在节点上 = 拖动节点(没拖动就是点击),按在空白处 = 平移画布 */
+  svg.addEventListener("pointerdown", e => {
+    const g = e.target.closest(".tg-node");
+    drag = { x0: e.clientX, y0: e.clientY, tx0: tx, ty0: ty, moved: false,
+      el: g, node: g ? nodes.get(g.dataset.key) : null, nx0: 0, ny0: 0 };
+    if (drag.node) { drag.nx0 = drag.node.x; drag.ny0 = drag.node.y; }
+    else svg.classList.add("panning");
+    try { svg.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  });
+  svg.addEventListener("pointermove", e => {
+    if (!drag) { highlight(e); return; }
+    const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.node) {
+      drag.node.x = drag.nx0 + dx / k; drag.node.y = drag.ny0 + dy / k;
+      drag.el.setAttribute("transform", `translate(${drag.node.x - TG_NW / 2},${drag.node.y - TG_NH / 2})`);
+      drawEdges();
+    } else { tx = drag.tx0 + dx; ty = drag.ty0 + dy; apply(); }
+  });
+  const endDrag = () => { drag = null; svg.classList.remove("panning"); };
+  svg.addEventListener("pointerup", e => {
+    const d = drag;
+    endDrag();
+    if (d && d.node && !d.moved) openNode(d.node);
+  });
+  svg.addEventListener("pointercancel", endDrag);
+  svg.addEventListener("pointerleave", () => {
+    if (!drag) { hoverKey = ""; setDim(""); }
+  });
+
+  /* 悬停节点:它与直接相连的节点、连线保持高亮(并显示被隐藏的端口标签),其余淡出 */
+  function setDim(key) {
+    const near = new Set([key]);
+    if (key) $$(".tg-edge", svg).forEach(el => {
+      if (el.dataset.a === key || el.dataset.b === key) { near.add(el.dataset.a); near.add(el.dataset.b); }
+    });
+    $$(".tg-node, .tg-edge", svg).forEach(el => {
+      const isEdge = el.classList.contains("tg-edge");
+      const on = !key || (isEdge ? el.dataset.a === key || el.dataset.b === key : near.has(el.dataset.key));
+      el.classList.toggle("tg-off", !on);
+      el.classList.toggle("tg-on", !!key && isEdge && on);
+    });
+  }
+  function highlight(e) {
+    const g = e.target.closest(".tg-node"), key = g ? g.dataset.key : "";
+    if (key === hoverKey) return;
+    hoverKey = key;
+    setDim(key);
+  }
+
+  function message() {
+    const msg = $("#topo-msg");
+    if (!(topo.managed || []).length) {
+      msg.className = "topo-msg";
+      msg.innerHTML = `<div class="empty-icon">◈</div><p>还没有纳管的交换机</p>
+        <button class="btn btn-primary" onclick="location.hash='#/app/switches'">去添加交换机</button>`;
+    } else if (!edges.length) {
+      msg.className = "topo-msg";
+      msg.innerHTML = `<div class="empty-icon">◈</div><p>暂无 LLDP 邻居数据</p>
+        <p class="topo-sub">采集时会自动读取 LLDP 邻居。请确认交换机已开启 LLDP（华为 / H3C：<span class="mono">lldp enable</span>，思科：<span class="mono">lldp run</span>），然后执行一次采集</p>`;
+    } else msg.className = "topo-msg hidden";
+  }
+
+  function rowHtml(u) {
+    const kd = TOPO_KIND[u.kind] || TOPO_KIND.unknown, mg = TOPO_MGMT[u.mgmt_source];
+    const src = TOPO_KIND_SRC[u.kind_source] || "";
+    const seen = u.seen_by.map(s => `<div class="topo-seen">
+      <a href="javascript:void(0)" class="tg-jump" data-id="${s.switch_id}" data-name="${esc(s.switch_name)}">${esc(s.switch_name)}</a>
+      <span class="mono">${esc(s.ifname)}</span>${s.neighbor_port ? ` <span class="muted">→</span> <span class="mono">${esc(s.neighbor_port)}</span>` : ""}</div>`).join("");
+    return `<tr>
+      <td><b>${esc(u.display_name)}</b>
+        ${u.display_name !== u.name ? `<div class="topo-sub">系统名 ${esc(u.name)}</div>` : ""}
+        ${u.chassis ? `<div class="mono topo-sub">${fmtMac(u.chassis)}</div>` : ""}</td>
+      <td><span class="badge ${kd.cls}" ${src ? `title="${esc(src)}"` : ""}>${kd.text}</span>
+        ${src && u.kind_source !== "caps" ? `<div class="topo-sub">${esc(src)}</div>` : ""}</td>
+      <td>${u.vendor_label ? esc(u.vendor_label) : '<span class="muted">未知</span>'}${u.vendor_supported ? "" : u.vendor_label ? '<div class="topo-sub">暂不支持采集</div>' : ""}</td>
+      <td>${u.mgmt ? `<span class="mono">${esc(u.mgmt)}</span> <span class="badge ${mg ? mg.cls : "neu"}" title="${esc(mg ? mg.tip : "")}">${mg ? mg.text : ""}</span>` : '<span class="muted">未发现</span>'}</td>
+      <td class="num">${u.host_count || ""}</td>
+      <td>${seen}</td>
+      <td style="white-space:nowrap">
+        <button class="link-btn act-detail" data-key="${esc(u.key)}">详情${u.host_count ? ` · ${u.host_count} 台终端` : ""}</button><br>
+        ${u.vendor_supported && u.kind !== "endpoint" ? `<button class="link-btn act-adopt" data-key="${esc(u.key)}">＋ 加入管理</button>` : ""}
+      </td></tr>`;
+  }
+
+  function renderTable() {
+    const box = $("#topo-table"), list = (topo && topo.unmanaged) || [];
+    const kind = $("#topo-kind").value, q = $("#topo-q").value.trim().toLowerCase();
+    $("#topo-unmanaged-n").textContent = list.length;
+    const rows = list.filter(u => (!kind || u.kind === kind) &&
+      (!q || [u.display_name, u.name, u.chassis, u.mgmt, u.vendor_label].join(" ").toLowerCase().includes(q)));
+    if (!rows.length) {
+      box.innerHTML = `<div class="empty"><div class="empty-icon">◈</div>
+        <p>${list.length ? "没有符合筛选条件的设备" : "暂无数据：LLDP 发现的邻居会列在这里（采集时自动获取）"}</p></div>`;
+      return;
+    }
+    box.innerHTML = `<div class="table-wrap"><table class="table">
+      <thead><tr><th>设备</th><th>类型</th><th>厂商</th><th>管理地址</th><th style="width:70px">下挂终端</th>
+        <th>连接位置（已纳管交换机 · 本端端口 → 对端端口）</th><th style="width:180px">操作</th></tr></thead>
+      <tbody>${rows.map(rowHtml).join("")}</tbody></table></div>`;
+    $$(".act-detail", box).forEach(b => b.onclick = () => openNeighbor(nodes.get(b.dataset.key)));
+    $$(".act-adopt", box).forEach(b => b.onclick = () => adopt(nodes.get(b.dataset.key)));
+    $$(".tg-jump", box).forEach(a => a.onclick = () => openPortsModal({ id: a.dataset.id, name: a.dataset.name }));
+  }
+
+  /* 「加入管理」:把 LLDP 发现的名称 / 地址 / 厂商 / 连接位置带进添加表单。
+     只预填,不会自动登录邻居设备——账号密码需要人工确认后再采集 */
+  function adopt(n) {
+    const d = n.data;
+    openSwitchModal(null, load, {
+      name: d.display_name || d.name, ip: d.mgmt || "", vendor: d.vendor || "", noMgmt: !d.mgmt,
+      note: ("LLDP 发现：" + d.seen_by.map(s =>
+        `${s.switch_name} ${s.ifname}${s.neighbor_port ? "→" + s.neighbor_port : ""}`).join("；")).slice(0, 255),
+    });
+  }
+
+  function openNode(n) {
+    if (n.managed) return openPortsModal({ id: n.data.id, name: n.data.name });
+    openNeighbor(n);
+  }
+
+  function openNeighbor(n) {
+    const d = n.data, kd = TOPO_KIND[d.kind] || TOPO_KIND.unknown, mg = TOPO_MGMT[d.mgmt_source];
+    const src = TOPO_KIND_SRC[d.kind_source] || "";
+    const canAdopt = d.vendor_supported && d.kind !== "endpoint";
+    const seen = d.seen_by.map(s => `<div class="arp-row"><b>${esc(s.switch_name)}</b>
+      <span class="mono">${esc(s.ifname)}${s.neighbor_port ? " → " + esc(s.neighbor_port) : ""}</span></div>`).join("");
+    const hosts = (d.hosts || []).map(xh => `<tr>
+      <td class="mono"><a class="port-ip" href="javascript:void(0)" data-ip="${esc(xh.ip)}">${esc(xh.ip)}</a></td>
+      <td class="mono">${fmtMac(xh.mac)}</td><td>${esc(xh.vendor || "—")}</td></tr>`).join("");
+    const close = h(`<button class="btn btn-ghost">关闭</button>`);
+    const add = h(`<button class="btn btn-primary">＋ 加入管理</button>`);
+    const m = openModal({
+      title: "LLDP 邻居详情", wide: true,
+      body: `
+        <div class="arp-box">
+          <div class="arp-title">设备</div>
+          <div class="arp-row"><b>${esc(d.display_name)}</b>
+            <span class="badge ${kd.cls}" ${src ? `title="${esc(src)}"` : ""}>${kd.text}${src && d.kind_source !== "caps" ? " · " + esc(src) : ""}</span></div>
+          ${d.display_name !== d.name ? `<div class="arp-row"><span>系统名</span><b>${esc(d.name)}</b></div>` : ""}
+          ${d.chassis ? `<div class="arp-row"><span>Chassis ID（MAC）</span><b class="mono">${fmtMac(d.chassis)}</b></div>` : ""}
+          <div class="arp-row"><span>厂商</span><b>${d.vendor_label ? esc(d.vendor_label) : "未知"}${d.vendor_supported ? "" : " · 暂不支持采集"}</b></div>
+          <div class="arp-row"><span>管理地址</span><b>${d.mgmt
+            ? `<span class="mono">${esc(d.mgmt)}</span> <span class="badge ${mg ? mg.cls : "neu"}" title="${esc(mg ? mg.tip : "")}">${mg ? mg.text : ""}</span>`
+            : "未发现"}</b></div>
+          ${d.desc ? `<div class="arp-row"><span>系统描述</span><b style="text-align:right;max-width:440px;word-break:break-all">${esc(d.desc)}</b></div>` : ""}
+        </div>
+        <div class="arp-box"><div class="arp-title">被哪些已纳管交换机看到（本端端口 → 对端端口）</div>${seen}</div>
+        <div class="arp-box" style="margin-bottom:0">
+          <div class="arp-title">下挂终端 ${d.host_count} 台（上联端口学到的 MAC × ARP 表）</div>
+          ${hosts ? `<div class="table-wrap"><table class="table">
+              <thead><tr><th>IP</th><th>MAC</th><th>厂商</th></tr></thead><tbody>${hosts}</tbody></table></div>
+            ${d.host_count > (d.hosts || []).length ? `<div class="topo-sub">仅显示前 ${(d.hosts || []).length} 台</div>` : ""}`
+            : `<div class="muted-box">${d.kind === "endpoint" ? "终端设备本身不下挂其他设备" : "暂未关联到终端：需要本端这个口下学到终端 MAC，且终端在 ARP 表里有记录"}</div>`}
+        </div>`,
+      footer: [close, add],
+    });
+    close.onclick = closeModal;
+    add.style.display = canAdopt ? "" : "none";
+    add.onclick = () => adopt(n);
+    $$(".port-ip", m.body).forEach(a => a.onclick = e => { e.preventDefault(); jumpToIp(a.dataset.ip); });
+  }
+
+  async function load() {
+    let data;
+    try { data = await api("/api/topology"); } catch (e) { return; }
+    topo = data;
+    const c = topo.counts || {};
+    $("#topo-kpis").innerHTML = [
+      `<span><b>${c.managed}</b>已纳管交换机</span>`,
+      `<span><b>${c.unmanaged}</b>未纳管邻居<em>其中交换机 / 路由器 ${c.unmanaged_switches} 台</em></span>`,
+      `<span><b>${c.edges}</b>拓扑连线</span>`,
+      `<span><b>${c.hosts}</b>邻居下挂终端<em>由 MAC 表 × ARP 表关联</em></span>`,
+    ].join("<i></i>");
+    build();
+    layout();
+    draw();
+    fit();
+    message();
+    renderTable();
+  }
+
+  await load();
+}
+
+function openSwitchModal(item, onSaved, prefill) {
   const isEdit = !!item;
+  const pf = (!isEdit && prefill) || {};   /* 从拓扑页「加入管理」带入:LLDP 发现的信息 */
   const cancel = h(`<button class="btn btn-ghost">取消</button>`);
   const test = h(`<button class="btn btn-ghost">测试连接</button>`);
   const ok = h(`<button class="btn btn-primary">${isEdit ? "保存" : "添加"}</button>`);
   const m = openModal({
-    title: isEdit ? "编辑交换机" : "添加交换机",
+    title: isEdit ? "编辑交换机" : (prefill ? "添加交换机 · 来自 LLDP 发现" : "添加交换机"),
     body: `
-      <div class="field"><label>名称 *</label><input class="input" id="sw-name" value="${esc(item ? item.name : "")}" placeholder="如 SW-Core-01"></div>
+      <div class="field"><label>名称 *</label><input class="input" id="sw-name" value="${esc(item ? item.name : pf.name || "")}" placeholder="如 SW-Core-01"></div>
       <div style="display:grid;grid-template-columns:1fr 110px;gap:12px">
-        <div class="field"><label>管理 IP *</label><input class="input mono" id="sw-ip" value="${esc(item ? item.ip : "")}" placeholder="192.168.0.1"></div>
+        <div class="field"><label>管理 IP *</label><input class="input mono" id="sw-ip" value="${esc(item ? item.ip : pf.ip || "")}" placeholder="${pf.noMgmt ? "LLDP 未发现管理地址，请手动填写" : "192.168.0.1"}"></div>
         <div class="field"><label>SSH 端口</label><input class="input num" id="sw-port" value="${item ? item.port : 22}"></div>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
@@ -1919,10 +2439,12 @@ function openSwitchModal(item, onSaved) {
         <div class="field"><label>SSH 用户名 *</label><input class="input" id="sw-user" value="${esc(item ? item.username : "")}" placeholder="SSH 登录账号"></div>
       </div>
       <div class="field"><label>SSH 密码 ${isEdit ? "（留空表示不修改）" : "*"}</label><input class="input" id="sw-pass" type="password" placeholder="SSH 登录密码"></div>
-      <div class="field"><label>备注</label><input class="input" id="sw-note" value="${esc(item ? item.note || "" : "")}" placeholder="位置、用途等"></div>`,
+      <div class="field"><label>备注</label><input class="input" id="sw-note" value="${esc(item ? item.note || "" : pf.note || "")}" placeholder="位置、用途等"></div>`,
     footer: [cancel, test, ok],
   });
-  if (item) $("#sw-vendor", m.body).value = item.vendor;
+  const vendorSel = $("#sw-vendor", m.body);
+  if (item) vendorSel.value = item.vendor;
+  else if (pf.vendor && $$("#sw-vendor option", m.body).some(o => o.value === pf.vendor)) vendorSel.value = pf.vendor;
   const collectForm = () => ({
     name: $("#sw-name", m.body).value.trim(),
     ip: $("#sw-ip", m.body).value.trim(),
@@ -1956,6 +2478,8 @@ function openSwitchModal(item, onSaved) {
       onSaved && onSaved();
     } catch (e) { /* toast 已弹 */ }
   };
+  /* 名称 / 地址 / 厂商 / 备注已带入,光标停在用户名;不会自动登录邻居设备 */
+  if (!isEdit && prefill) $("#sw-user", m.body).focus();
 }
 
 /* 端口视图 + 接线表:端口 up/down、MAC 明细(IP/厂商/在线)、LLDP 邻居 */
@@ -1974,8 +2498,11 @@ async function openPortsModal(sw) {
         <td>${p.link === "up" ? '<span class="badge ok">up</span>' : '<span class="badge neu">down</span>'}</td>
         <td class="num">${p.pvid || "—"}</td>
         <td>
-          ${p.lldp.length ? p.lldp.map(l =>
-            `<div class="port-lldp">⇄ ${esc(l.name)}${l.port ? ` <span class="mono" style="color:var(--dim)">${esc(l.port)}</span>` : ""}</div>`).join("") : ""}
+          ${p.lldp.length ? p.lldp.map(l => {
+            /* 邻居的管理地址 / 厂商来自 LLDP 详细信息(v1.15 起),老数据为空 */
+            const extra = [l.vendor_label, l.mgmt].filter(Boolean).join(" · ");
+            return `<div class="port-lldp">⇄ ${esc(l.name)}${l.port ? ` <span class="mono" style="color:var(--dim)">${esc(l.port)}</span>` : ""}${extra ? ` <span class="port-vendor">${esc(extra)}</span>` : ""}</div>`;
+          }).join("") : ""}
           ${p.macs.length ? p.macs.slice(0, 6).map(x => `
             <div class="port-mac">
               ${(x.ips || []).length
@@ -2364,7 +2891,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.14.8"],
+      ["版本", "v1.15.0"],
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'

@@ -17,7 +17,7 @@ from ..db import get_db
 from ..deps import require_db, require_user
 from ..errors import ApiError
 from ..models import ArpEntry, CollectLog, Subnet, Switch
-from ..oui import vendor_of
+from ..oui import vendor_code_from_desc, vendor_code_from_mac, vendor_of
 from ..security import decrypt_secret, encrypt_secret
 
 router = APIRouter(prefix="/api/switches", tags=["switches"])
@@ -306,6 +306,12 @@ def _apply_details(db: Session, sw: Switch, details: dict, now: datetime) -> int
 
     old_links = {p.ifname: p.link for p in
                  db.query(SwitchPort).filter(SwitchPort.switch_id == sw.id).all()}
+    lldp_rows, lldp_seen = [], set()
+    for r in details.get("lldp") or []:   # 表上有 (交换机, 端口, 邻居名) 唯一约束
+        key = (r["ifname"], r["neighbor_name"])
+        if key not in lldp_seen:
+            lldp_seen.add(key)
+            lldp_rows.append(r)
     for model, rows, mk in (
         (SwitchPort, details.get("ports") or [],
          lambda r: SwitchPort(switch_id=sw.id, ifname=r["ifname"],
@@ -314,10 +320,14 @@ def _apply_details(db: Session, sw: Switch, details: dict, now: datetime) -> int
         (MacRow, details.get("macs") or [],
          lambda r: MacRow(switch_id=sw.id, mac=r["mac"], vlan=r.get("vlan"),
                           ifname=r["ifname"], updated_at=now)),
-        (LldpNeighbor, details.get("lldp") or [],
+        (LldpNeighbor, lldp_rows,
          lambda r: LldpNeighbor(switch_id=sw.id, ifname=r["ifname"],
                                 neighbor_name=r["neighbor_name"],
                                 neighbor_port=r.get("neighbor_port"),
+                                neighbor_chassis=r.get("neighbor_chassis") or None,
+                                neighbor_mgmt=r.get("neighbor_mgmt") or None,
+                                neighbor_caps=r.get("neighbor_caps") or None,
+                                neighbor_desc=(r.get("neighbor_desc") or "")[:255] or None,
                                 updated_at=now)),
     ):
         if rows:
@@ -460,20 +470,21 @@ def switch_ports(sid: int, db: Session = Depends(get_db),
     ports = (db.query(SwitchPort).filter(SwitchPort.switch_id == sid)
              .order_by(SwitchPort.ifname).all())
     macs = db.query(MacRow).filter(MacRow.switch_id == sid).all()
-    lldps = db.query(LldpNeighbor).filter(LldpNeighbor.switch_id == sid).all()
+    lldp_rows = db.query(LldpNeighbor).filter(LldpNeighbor.switch_id == sid).all()
     notes = {n.ifname: n.remark for n in
              db.query(PortNote).filter(PortNote.switch_id == sid).all()}
 
-    # MAC → ARP(IP/在线)反查:接线表里直接给出 端口 → IP
+    # MAC → ARP(IP/在线)反查:接线表里直接给出 端口 → IP。
+    # 同一 MAC 可能出现在多台交换机的 ARP 表里,按 (IP, 在线) 去重
     mac_set = {m.mac for m in macs}
     arp_by_mac = {}
     if mac_set:
         for ip, mac, online in db.query(ArpEntry.ip, ArpEntry.mac, ArpEntry.online):
             if mac in mac_set:
-                arp_by_mac.setdefault(mac, []).append((ip, bool(online)))
+                arp_by_mac.setdefault(mac, {})[(ip, bool(online))] = None
 
     lldp_by_port = {}
-    for l in lldps:
+    for l in lldp_rows:
         lldp_by_port.setdefault(l.ifname, []).append(l)
 
     macs_by_port = {}
@@ -490,13 +501,21 @@ def switch_ports(sid: int, db: Session = Depends(get_db),
         rows = macs_by_port.get(p.ifname, [])
         mac_items = []
         for m in sorted(rows, key=lambda x: x.mac):
-            arps = arp_by_mac.get(m.mac, [])
+            arps = arp_by_mac.get(m.mac, {})
             mac_items.append({
                 "mac": m.mac, "vlan": m.vlan, "vendor": vendor_of(m.mac),
                 "ips": [{"ip": ip, "online": on} for ip, on in sorted(arps)],
             })
-        neighbors = [{"name": l.neighbor_name, "port": l.neighbor_port}
-                     for l in lldp_by_port.get(p.ifname, [])]
+        neighbors = [{
+            "name": l.neighbor_name, "port": l.neighbor_port,
+            "chassis": l.neighbor_chassis or "", "mgmt": l.neighbor_mgmt or "",
+            "caps": l.neighbor_caps or "", "desc": l.neighbor_desc or "",
+            # 厂商:系统描述关键字优先,其次 Chassis MAC 的 OUI(都认不出则留空)
+            "vendor_label": collector.VENDORS.get(
+                vendor_code_from_desc(l.neighbor_desc)
+                or vendor_code_from_mac(l.neighbor_chassis) or "")
+            or vendor_of(l.neighbor_chassis) or "",
+        } for l in lldp_by_port.get(p.ifname, [])]
         items.append({
             "ifname": p.ifname, "link": p.link, "pvid": p.pvid,
             "mac_count": len(rows), "macs": mac_items,
@@ -510,7 +529,7 @@ def switch_ports(sid: int, db: Session = Depends(get_db),
         "orphan_macs": [],  # 预留:不在任何已知端口的 MAC
         "totals": {"ports": len(items),
                    "up": sum(1 for i in items if i["link"] == "up"),
-                   "lldp": len(lldps), "macs": len(macs)},
+                   "lldp": len(lldp_rows), "macs": len(macs)},
     }
 
 

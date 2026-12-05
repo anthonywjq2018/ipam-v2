@@ -811,13 +811,18 @@ def run():
 
         # —— 统一门户 SSO:票据换 token / 伪造票据拒绝 / 自动建用户 ——
         import jwt as _jwt
-        _sso = load_config().get("sso_secret") or "test-sso-secret"
+        _cfg_sso = load_config()
+        _orig_sso = _cfg_sso.get("sso_secret")
+        _sso = _orig_sso or "test-sso-secret"
+        if not _orig_sso:       # 用例自备密钥:没配置门户登录的机器上也能验 SSO
+            _cfg_sso["sso_secret"] = _sso
+            save_config(_cfg_sso)
         good = _jwt.encode({"u": "portal-user"}, _sso, algorithm="HS256")
         r = client.post("/api/auth/sso", json={"ticket": good})
         sso = r.json()
-        check("sso ticket -> token", r.status_code == 200 and sso["token"]
-              and sso["username"] == "portal-user"
-              and sso["must_change_password"] is False, str(r.status_code))
+        check("sso ticket -> token", r.status_code == 200 and sso.get("token")
+              and sso.get("username") == "portal-user"
+              and sso.get("must_change_password") is False, str(r.status_code))
         H2 = {"Authorization": "Bearer " + sso["token"]}
         r = client.get("/api/auth/me", headers=H2)
         check("sso token works on /me",
@@ -827,6 +832,12 @@ def run():
         check("sso forged ticket rejected", r.status_code == 401)
         r = client.post("/api/auth/sso", json={"ticket": "not-a-jwt"})
         check("sso garbage ticket rejected", r.status_code == 401)
+        if not _orig_sso:       # 还原:这台机器并没有配置门户登录
+            _cfg_sso = load_config()
+            _cfg_sso.pop("sso_secret", None)
+            save_config(_cfg_sso)
+            check("sso disabled when secret removed",
+                  client.post("/api/auth/sso", json={"ticket": good}).status_code == 400)
 
         # —— 巡检报告:生成 / 查看 / 导出 / 配置 ——
         r = client.post("/api/reports/generate?days=7", headers=H)
@@ -991,6 +1002,274 @@ def run():
                     sdb.query(_Switch).count())
         check("cascade removed all child rows", left == (0, 0, 0, 0, 0),
               str(left))
+
+        # —— LLDP 详细信息 + 网络拓扑(自建自清:两台独立交换机,数据全部虚构) ——
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from sqlalchemy import inspect as _inspect
+        from sqlalchemy import text as _t2
+        from app.models import LldpNeighbor as _Lldp
+        from app.routers.topology import classify as _classify
+
+        def _mk_sw(name, ip, vendor):
+            r = client.post("/api/switches", headers=H, json={
+                "name": name, "ip": ip, "vendor": vendor,
+                "username": "netops", "password": "Ssh@Pass1"})
+            assert r.status_code in (200, 201), r.text[:120]
+            return r.json()["id"]
+
+        check("classify neighbor by caps / port id / mac count",
+              _classify("Bridge,Router", "", 0) == ("switch", "caps")
+              and _classify("Bridge,WLAN Access Point", "", 0) == ("ap", "caps")
+              and _classify("Bridge,AP", "", 0) == ("ap", "caps")   # 已规范化入库的取值
+              and _classify("Station", "Port 1", 3) == ("endpoint", "caps")
+              and _classify("", "GigabitEthernet1/0/1", 0) == ("switch", "portid")
+              and _classify("", "a0b1-c2d3-e4f5", 1) == ("endpoint", "portid")
+              and _classify("", "", 3) == ("switch", "macs")
+              and _classify("", "", 1) == ("unknown", ""), "")
+
+        core_id = _mk_sw("Core-A", "10.255.10.11", "h3c")
+        acc_id = _mk_sw("Acc-B", "10.255.10.12", "huawei")
+        _sw3 = {   # Floor-Sw-3:带详细信息的完整记录(下面故意重复上报一次)
+            "ifname": "GE1/0/3", "neighbor_name": "Floor-Sw-3",
+            "neighbor_port": "GigabitEthernet1/0/1", "neighbor_chassis": "58a62b7c9a01",
+            "neighbor_mgmt": "10.255.3.1", "neighbor_caps": "Bridge",
+            "neighbor_desc": "H3C Comware Software, Version 5.20, Release 1108"}
+        with dbmod._state["session_factory"]() as sdb:
+            core, acc = sdb.get(_Switch, core_id), sdb.get(_Switch, acc_id)
+            _apply_details(sdb, core, {
+                "ports": [{"ifname": n, "link": "up", "pvid": ""} for n in (
+                    "XGE1/0/1", "GE1/0/3", "GE1/0/5", "GE1/0/7", "GE1/0/9",
+                    "GE1/0/11", "GE1/0/13", "GE1/0/17")],
+                "macs": [
+                    {"mac": "548998b63f1a", "vlan": "10", "ifname": "GE1/0/3"},
+                    {"mac": "58a62b7c9a02", "vlan": "10", "ifname": "GE1/0/5"},
+                    {"mac": "a0b1c2d300aa", "vlan": "10", "ifname": "GE1/0/5"},
+                    {"mac": "a0b1c2d300bb", "vlan": "10", "ifname": "GE1/0/5"},
+                    {"mac": "00000ca0b1c3", "vlan": "20", "ifname": "GE1/0/7"},
+                    {"mac": "00000ca0ff0f", "vlan": "20", "ifname": "GE1/0/17"},
+                ],
+                "lldp": [
+                    # 对端系统名与库里登记的名字不同,靠管理地址认出是已纳管的 Acc-B
+                    {"ifname": "XGE1/0/1", "neighbor_name": "upstream-core",
+                     "neighbor_port": "XGE1/0/2", "neighbor_chassis": "d8c46a1b0100",
+                     "neighbor_mgmt": "10.255.10.12", "neighbor_caps": "Bridge,Router",
+                     "neighbor_desc": "H3C Comware Software, Version 7.1.070"},
+                    _sw3, dict(_sw3, neighbor_port="GigabitEthernet1/0/2"),  # 重复行
+                    # 没报管理地址:靠 chassis MAC 在 ARP 表里找到
+                    {"ifname": "GE1/0/5", "neighbor_name": "Floor-Sw-4",
+                     "neighbor_port": "GigabitEthernet1/0/1",
+                     "neighbor_chassis": "58a62b7c9a02",
+                     "neighbor_mgmt": "", "neighbor_caps": ""},
+                    # 没有系统名的终端:对端端口就是它自己的 MAC
+                    {"ifname": "GE1/0/7", "neighbor_name": "0000-0ca0-b1c2",
+                     "neighbor_port": "0000-0ca0-b1c2", "neighbor_chassis": "00000ca0b1c2"},
+                    {"ifname": "GE1/0/9", "neighbor_name": "IP-Cam-301",
+                     "neighbor_port": "Port 1", "neighbor_chassis": "58a62b7c9a10",
+                     "neighbor_mgmt": "192.168.1.63", "neighbor_caps": "Station"},
+                    # 不支持的厂商、同名多台:按 chassis 区分
+                    {"ifname": "GE1/0/11", "neighbor_name": "Ruijie",
+                     "neighbor_port": "Gi0/1", "neighbor_chassis": "d8c46a1b0011"},
+                    # 升级前的数据:没有详细信息字段
+                    {"ifname": "GE1/0/13", "neighbor_name": "Ruijie", "neighbor_port": "Gi0/2"},
+                    # 自己看到自己(端口自环):不应画成连线
+                    {"ifname": "GE1/0/15", "neighbor_name": "core-a",
+                     "neighbor_port": "GE1/0/15"},
+                    {"ifname": "GE1/0/17", "neighbor_name": "0000-0ca0-b1d0",
+                     "neighbor_port": "0000-0ca0-b1d0", "neighbor_chassis": "00000ca0b1d0"},
+                    # 没有系统名、OUI 也认不出的终端:只显示「终端 + MAC 后 4 位」
+                    {"ifname": "GE1/0/19", "neighbor_name": "a0b1-c2d3-00aa",
+                     "neighbor_port": "a0b1-c2d3-00aa", "neighbor_chassis": "a0b1c2d300aa"},
+                ],
+            }, datetime.now())
+            _apply_details(sdb, acc, {
+                "ports": [{"ifname": "Ten-GigabitEthernet1/0/2", "link": "up", "pvid": ""},
+                          {"ifname": "GE1/0/24", "link": "up", "pvid": "10"}],
+                "macs": [],
+                "lldp": [
+                    # 反方向:名字大小写不同、接口用全称 → 应与 Core-A 报的合并成一条
+                    {"ifname": "Ten-GigabitEthernet1/0/2", "neighbor_name": "Core-a",
+                     "neighbor_port": "XGE1/0/1", "neighbor_chassis": "d8c46a1b0101",
+                     "neighbor_mgmt": "10.255.10.11", "neighbor_caps": "Bridge,Router"},
+                    dict(_sw3, ifname="GE1/0/24", neighbor_port="GigabitEthernet1/0/48"),
+                ],
+            }, datetime.now())
+            _apply_arp_upsert(sdb, core, [
+                {"ip": "192.168.1.61", "mac": "a0b1c2d300aa", "vlan": "10",
+                 "interface": "GE1/0/5"},
+                {"ip": "192.168.1.62", "mac": "00000ca0b1c3", "vlan": "20",
+                 "interface": "GE1/0/7"},
+                {"ip": "192.168.1.65", "mac": "00000ca0ff0f", "vlan": "20",
+                 "interface": "GE1/0/17"},
+                {"ip": "192.168.1.64", "mac": "58a62b7c9a02", "vlan": "10",
+                 "interface": "GE1/0/5"},
+                # 同一 IP/MAC 出现在两台交换机的 ARP 表里:端口视图不应重复显示
+                {"ip": "192.168.1.10", "mac": "548998b63f1a", "vlan": "10",
+                 "interface": "GE1/0/3"},
+            ], datetime.now())
+            _apply_arp_upsert(sdb, acc, [
+                {"ip": "192.168.1.10", "mac": "548998b63f1a", "vlan": "10",
+                 "interface": "GE1/0/24"},
+            ], datetime.now())
+            sdb.commit()
+            stored = {(x.ifname, x.neighbor_name): x for x in
+                      sdb.query(_Lldp).filter(_Lldp.switch_id == core_id)}
+        _up = stored[("XGE1/0/1", "upstream-core")]
+        check("lldp detail fields stored",
+              (_up.neighbor_mgmt, _up.neighbor_chassis, _up.neighbor_caps)
+              == ("10.255.10.12", "d8c46a1b0100", "Bridge,Router")
+              and len(stored) == 10, str(sorted(stored)))
+        check("lldp rows without detail kept (data from before upgrade)",
+              stored[("GE1/0/13", "Ruijie")].neighbor_mgmt is None
+              and stored[("GE1/0/13", "Ruijie")].neighbor_chassis is None)
+        check("lldp duplicate (port, neighbor) rows merged",
+              sum(1 for (_p, n) in stored if n == "Floor-Sw-3") == 1, "")
+
+        r = client.get("/api/switches/%d/ports" % core_id, headers=H)
+        pv = {p["ifname"]: p for p in r.json()["ports"]}
+        _m3 = pv["GE1/0/3"]["macs"]
+        check("port view: same ip seen in two switches' arp shown once",
+              r.status_code == 200 and len(_m3) == 1
+              and _m3[0]["ips"] == [{"ip": "192.168.1.10", "online": True}], str(_m3))
+        _nb = pv["XGE1/0/1"]["lldp"]
+        check("port view: lldp neighbor carries detail",
+              _nb == [{"name": "upstream-core", "port": "XGE1/0/2",
+                       "chassis": "d8c46a1b0100", "mgmt": "10.255.10.12",
+                       "caps": "Bridge,Router", "desc": "H3C Comware Software, Version 7.1.070",
+                       "vendor_label": "新华三 / H3C"}], str(_nb))
+        check("port view: lldp neighbor without detail still shown",
+              pv["GE1/0/13"]["lldp"] == [{"name": "Ruijie", "port": "Gi0/2",
+                                          "chassis": "", "mgmt": "", "caps": "",
+                                          "desc": "", "vendor_label": ""}],
+              str(pv["GE1/0/13"]["lldp"]))
+
+        check("topology without token -> 401",
+              client.get("/api/topology").status_code == 401)
+        r = client.get("/api/topology", headers=H)
+        topo = r.json()
+        man = {m["id"]: m for m in topo["managed"]}
+        unr = {n["key"]: n for n in topo["unmanaged"]}
+
+        def _edge(src_id, dst_key):
+            for e in topo["edges"]:
+                if e["src"].get("id") == src_id and e["dst"].get("key") == dst_key:
+                    return e
+            return None
+
+        def _mgedge(x, y):
+            return next((e for e in topo["edges"]
+                         if {e["src"].get("id"), e["dst"].get("id")} == {x, y}), None)
+
+        check("topology managed switches",
+              r.status_code == 200 and set(man) == {core_id, acc_id}
+              and man[core_id]["name"] == "Core-A" and man[core_id]["lldp_count"] == 10
+              and man[core_id]["ports_total"] == 8 and man[core_id]["mac_count"] == 6
+              and man[acc_id]["lldp_count"] == 2, r.text[:200])
+        link = _mgedge(core_id, acc_id) or {}
+        check("topology merges two-way managed link (name + ip + ifname alias)",
+              link.get("both_ways") is True
+              and (link.get("src_port"), link.get("dst_port")) == ("XGE1/0/1", "XGE1/0/2")
+              and link["src"]["type"] == "managed" and link["dst"]["type"] == "managed",
+              str(link))
+        f3 = unr.get("u:mac:58a62b7c9a01") or {}
+        check("topology: neighbor seen by two switches, mgmt from lldp",
+              (f3.get("mgmt"), f3.get("mgmt_source")) == ("10.255.3.1", "lldp")
+              and (f3.get("vendor"), f3.get("vendor_supported")) == ("h3c", True)
+              and (f3.get("kind"), f3.get("kind_source")) == ("switch", "caps")
+              and [(s["switch_id"], s["ifname"]) for s in f3.get("seen_by", [])]
+              == [(core_id, "GE1/0/3"), (acc_id, "GE1/0/24")]
+              and f3.get("host_count") == 1
+              and f3["hosts"][0]["ip"] == "192.168.1.10", str(f3))
+        f4 = unr.get("u:mac:58a62b7c9a02") or {}
+        check("topology: mgmt from arp by chassis mac, hosts behind the neighbor",
+              (f4.get("mgmt"), f4.get("mgmt_source")) == ("192.168.1.64", "arp")
+              and (f4.get("kind"), f4.get("kind_source")) == ("switch", "portid")
+              and f4.get("host_count") == 1
+              and [(h["ip"], h["mac"]) for h in f4.get("hosts", [])]
+              == [("192.168.1.61", "a0b1c2d300aa")], str(f4))
+        ep = unr.get("u:mac:00000ca0b1c2") or {}
+        check("topology: mac-only endpoint, mgmt inferred from near mac + oui vendor",
+              (ep.get("kind"), ep.get("kind_source")) == ("endpoint", "portid")
+              and (ep.get("mgmt"), ep.get("mgmt_source")) == ("192.168.1.62", "inferred")
+              and ep.get("vendor") == "cisco"
+              and ep.get("display_name") == "思科 终端 b1c2", str(ep))
+        far = unr.get("u:mac:00000ca0b1d0") or {}
+        check("topology: mac too far from chassis is not inferred",
+              far.get("mgmt") == "" and far.get("mgmt_source") == ""
+              and far.get("display_name") == "思科 终端 b1d0", str(far))
+        anon = unr.get("u:mac:a0b1c2d300aa") or {}
+        check("topology: mac-only endpoint without known vendor",
+              (anon.get("kind"), anon.get("kind_source")) == ("endpoint", "portid")
+              and anon.get("display_name") == "终端 00aa", str(anon))
+        cam = unr.get("u:mac:58a62b7c9a10") or {}
+        check("topology: endpoint by caps carries no hosts",
+              (cam.get("kind"), cam.get("kind_source")) == ("endpoint", "caps")
+              and cam.get("mgmt") == "192.168.1.63"
+              and cam.get("hosts") == [] and cam.get("host_count") == 0, str(cam))
+        rj = unr.get("u:mac:d8c46a1b0011") or {}
+        rj2 = unr.get("u:name:ruijie") or {}
+        check("topology: unsupported vendor / duplicate sysnames told apart",
+              rj.get("vendor") is None and rj.get("vendor_supported") is False
+              and (rj.get("kind"), rj.get("kind_source")) == ("switch", "portid")
+              and (rj.get("display_name"), rj2.get("display_name"))
+              == ("Ruijie (0011)", "Ruijie") and rj2.get("chassis") == "",
+              str((rj, rj2)))
+        e3 = _edge(core_id, "u:mac:58a62b7c9a01") or {}
+        e3b = _edge(acc_id, "u:mac:58a62b7c9a01") or {}
+        e4 = _edge(core_id, "u:mac:58a62b7c9a02") or {}
+        check("topology: edges carry both port labels",
+              e4.get("src_port") == "GE1/0/5"
+              and e4.get("dst_port") == "GigabitEthernet1/0/1"
+              and e3.get("dst_port") == "GigabitEthernet1/0/1"
+              and e3.get("dst", {}).get("type") == "unmanaged"
+              and (e3b.get("src_port"), e3b.get("dst_port"))
+              == ("GE1/0/24", "GigabitEthernet1/0/48"), str(topo["edges"]))
+        check("topology counts",
+              topo["counts"] == {"managed": 2, "unmanaged": 8, "unmanaged_switches": 4,
+                                 "edges": 10, "hosts": 2}, str(topo["counts"]))
+
+        r = client.delete("/api/switches/%d" % acc_id, headers=H)
+        topo = client.get("/api/topology", headers=H).json()
+        check("topology follows switch deletion",
+              r.status_code == 200
+              and [m["id"] for m in topo["managed"]] == [core_id]
+              and all(acc_id not in (e["src"].get("id"), e["dst"].get("id"))
+                      for e in topo["edges"])
+              and len(topo["edges"]) == 9 and len(topo["unmanaged"]) == 9,
+              str(topo["counts"]))
+        client.delete("/api/switches/%d" % core_id, headers=H)
+        topo = client.get("/api/topology", headers=H).json()
+        check("topology empty after switches removed",
+              topo["managed"] == [] and topo["unmanaged"] == []
+              and topo["edges"] == [], str(topo["counts"]))
+
+        # —— 存量库迁移:v1.15.0 之前的 lldp_neighbors(没有详细信息列)自动补列 ——
+        mig_dir = tempfile.mkdtemp(prefix="ipam-mig-test-")
+        old = create_engine("sqlite:///" + str(Path(mig_dir) / "old.db"), future=True)
+        try:
+            with old.begin() as oc:
+                oc.execute(_t2(
+                    "CREATE TABLE lldp_neighbors (id INTEGER NOT NULL, "
+                    "switch_id INTEGER NOT NULL, ifname VARCHAR(64) NOT NULL, "
+                    "neighbor_name VARCHAR(128) NOT NULL, neighbor_port VARCHAR(64), "
+                    "updated_at DATETIME, PRIMARY KEY (id), "
+                    "CONSTRAINT uq_lldp UNIQUE (switch_id, ifname, neighbor_name))"))
+                oc.execute(_t2("INSERT INTO lldp_neighbors VALUES "
+                               "(1, 1, 'GE1/0/1', 'Old-Nbr', 'GE1/0/2', NULL)"))
+            dbmod._migrate_legacy(old)
+            dbmod._migrate_legacy(old)            # 重复执行无副作用
+            dbmod.Base.metadata.create_all(old)   # create_all 不会给已有表加列
+            with sessionmaker(bind=old, future=True)() as odb:
+                got = odb.query(_Lldp).all()
+            cols = {c["name"] for c in _inspect(old).get_columns("lldp_neighbors")}
+            check("legacy lldp_neighbors gains detail columns",
+                  {"neighbor_chassis", "neighbor_mgmt", "neighbor_caps", "neighbor_desc"}
+                  <= cols and len(got) == 1 and got[0].neighbor_name == "Old-Nbr"
+                  and got[0].neighbor_mgmt is None, str(sorted(cols)))
+        finally:
+            old.dispose()
+            shutil.rmtree(mig_dir, ignore_errors=True)
 
         # —— 备份与恢复(隔离:临时 DB 文件/临时备份目录/配置快照,不碰真实文件) ——
         import io

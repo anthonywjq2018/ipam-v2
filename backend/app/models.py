@@ -294,6 +294,11 @@ class LldpNeighbor(Base):
     ifname: Mapped[str] = mapped_column(String(64), nullable=False)
     neighbor_name: Mapped[str] = mapped_column(String(128), nullable=False)
     neighbor_port: Mapped[Optional[str]] = mapped_column(String(64))
+    # 以下来自 LLDP 详细信息(v1.15.0 起):老设备不支持该命令或升级前的数据为空
+    neighbor_chassis: Mapped[Optional[str]] = mapped_column(String(32))   # 规范化 12 位 MAC
+    neighbor_mgmt: Mapped[Optional[str]] = mapped_column(String(64))      # 邻居管理地址(IPv4)
+    neighbor_caps: Mapped[Optional[str]] = mapped_column(String(128))     # 能力集 Bridge,Router
+    neighbor_desc: Mapped[Optional[str]] = mapped_column(String(255))     # 系统描述
     updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
     switch = relationship("Switch", back_populates="lldp_neighbors")

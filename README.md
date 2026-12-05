@@ -19,7 +19,9 @@
 读取 ARP 表、MAC 地址表、LLDP 邻居和端口状态，再把**交换机实际看到的**和
 **人工登记的**放进同一张 **16×16 网格**——每个 /24 网段一块，绿色是在线、
 蓝色是已登记、红色是曾经出现但当前离线，整个网段的情况一眼看清。地址的上线、
-离线、改 IP、端口断连、IP 冲突等变化会被自动记录，并汇总到仪表盘。
+离线、改 IP、端口断连、IP 冲突等变化会被自动记录，并汇总到仪表盘。LLDP 邻居
+会被还原成一张**网络拓扑**：哪些交换机还没纳入管理、每台邻居交换机下面挂了
+哪些终端，一目了然。
 
 它的特点是**轻**：单机运行，默认使用本地 SQLite，前端不依赖任何外部 CDN，
 可以完全离线部署在一台内网机器上（Windows 双击 `start.bat` 即可，其他系统用
@@ -31,12 +33,13 @@
 
 | 模块 | 主要能力 |
 | --- | --- |
-| 自动采集 | SSH 读取交换机 ARP 表（华为 / H3C / 思科）、MAC 地址表、LLDP 邻居与端口状态；定时采集、启动即采集；新发现的网段自动建子网 |
+| 自动采集 | SSH 读取交换机 ARP 表（华为 / H3C / 思科）、MAC 地址表、LLDP 邻居（简表 + 详细信息）与端口状态；H3C 自动区分 Comware V5 / V7 的命令写法；定时采集、启动即采集；新发现的网段自动建子网 |
 | 网格可视化 | 每个 /24 网段一块 16×16 网格，在线 / 已登记 / 已保留 / 离线 / 网关分色；悬停看详情、点击登记；按交换机 / VLAN / IP 快速定位 |
 | 变更与告警 | IP 冲突检测；设备上线 / 离线通知；改 IP 提醒（需人工确认）；端口 up/down 变化告警；每个 IP 的设备时间线 |
 | 设备识别 | 内嵌 IEEE OUI 数据（3.1 万条前缀）识别 MAC 厂商 |
 | IP 登记 | 主机名 / 描述 / 保留标记；内置房间号、使用人、处室单位、终端类型字段，可自定义增删；CSV 批量导入导出；离线地址一键清除 |
-| 端口视图 | 交换机端口接线表：up/down、PVID、终端 MAC→IP、LLDP 邻居；端口用途备注 |
+| 端口视图 | 交换机端口接线表：up/down、PVID、终端 MAC→IP、LLDP 邻居（含管理地址与厂商）；端口用途备注 |
+| 网络拓扑 | 根据 LLDP 邻居自动还原交换机之间的连线（已纳管 / 未纳管邻居，两端端口）；邻居的管理地址、下挂终端由 ARP 表与 MAC 地址表自动关联；未纳管交换机一键「加入管理」 |
 | 数据治理 | 全部设备明细表、在线完善登记、登记率统计、离线超期统计、组合筛选与 CSV 导出 |
 | 主机监控 | TCP 探活（tcping）监控服务器 / 打印机等不经采集交换机的设备 |
 | 巡检报告 | 周期性运维快照（新增 / 下线设备、离线超期、冲突、改 IP、网段健康、采集状况），可导出 HTML |
@@ -54,6 +57,11 @@
 与最近 24 小时的设备上下线通知
 
 ![仪表盘](docs/screenshots/dashboard.png)
+
+**网络拓扑**：由 LLDP 邻居还原的连线关系（实线 = 已纳管交换机，虚线 = 未纳管邻居），
+下方是发现的未纳管设备清单——类型、厂商、管理地址（及来源）、下挂终端数、连接位置
+
+![网络拓扑](docs/screenshots/topology.png)
 
 | 子网网格（16×16） | 端口视图 / 接线表 |
 | --- | --- |
@@ -96,8 +104,23 @@
   需人工点击「确认」后才不再提示，确认人与时间留档备查
   （`GET /api/stats/mac-changes`、`POST /api/stats/mac-changes/{id}/confirm`）
 - **交换机端口视图 / 接线表**：采集时同步获取 MAC 地址表、LLDP 邻居与端口状态，
-  每个端口展示 up/down、PVID、终端 MAC（IP · 厂商）与 LLDP 邻居，点击 IP 直达网格；
-  端口可标注**用途备注**（行内编辑，回车保存，采集覆盖端口数据不影响备注）
+  每个端口展示 up/down、PVID、终端 MAC（IP · 厂商）与 LLDP 邻居（含管理地址与厂商），
+  点击 IP 直达网格；端口可标注**用途备注**（行内编辑，回车保存，采集覆盖端口数据不影响备注）
+- **LLDP 邻居详细信息**：采集时在 LLDP 简表之外再读一次详细输出（华为 `display lldp neighbor`、
+  H3C `display lldp neighbor-information verbose`、思科 `show lldp neighbors detail`），
+  得到每个邻居的 管理地址 / Chassis MAC / 系统描述 / 能力集；老设备不支持该命令时
+  自动降级为只有简表，不影响其余采集
+- **H3C Comware V5 / V7 自适应**：H3C 采集先看 `display version`，V5 及更早版本改用
+  `display brief interface`、`display lldp neighbor-information list` 等旧命令写法
+- **网络拓扑**：根据 LLDP 邻居还原「已纳管交换机 / 未纳管邻居」及其连线（手写 SVG，
+  可平移缩放、拖动节点，连线两端标注端口）；两台已纳管交换机互相看到时合并为一条
+  并标为「两端互见」，只有一侧上报的用虚线表示（`GET /api/topology`）
+- **ARP 与邻居自动关联**：邻居的管理地址按「LLDP 管理地址 → ARP 表匹配 Chassis MAC →
+  同前缀 MAC 推断」的顺序得出，并标明来源；上联端口学到的 MAC 经 ARP 表换成 IP，
+  得到每台邻居交换机下挂的终端清单
+- **发现未纳管设备**：设备类型（交换机 / AP / 终端）与厂商按能力集、系统描述、
+  对端端口形态、OUI 自动判断；华为 / H3C / 思科的未纳管交换机可一键「加入管理」，
+  名称 / 地址 / 厂商 / 连接位置自动带入添加表单（只预填，不会自动登录邻居设备）
 - **端口状态变化告警**：端口 up ↔ down 变化在采集时自动检测，
   汇总于仪表盘运行告警（最近 24 小时，断开红色 / 恢复橙色，附端口备注）
 - **全局搜索**：侧边栏搜索框支持 IP 前缀 / MAC / 主机名 / 使用人等字段值，
@@ -229,8 +252,8 @@ python -m pip download -r backend/requirements.txt -d wheels \
 
 ## 页面说明
 
-登录后左侧菜单依次为：**仪表盘 → 交换机管理 → 子网管理 → 数据治理 →
-主机监控 → 巡检报告 → 系统设置**。
+登录后左侧菜单依次为：**仪表盘 → 交换机管理 → 网络拓扑 → 子网管理 → 数据治理 →
+主机监控 → 巡检报告 → 系统设置**（共 8 个页面）。
 
 ### 仪表盘
 
@@ -245,7 +268,25 @@ python -m pip download -r backend/requirements.txt -d wheels \
   不会重复。单 VLAN 网段命名为「VLAN N · 自动发现」，网关尽量从 Vlanif 接口
   表项推断
 - 「ARP 表」弹窗：分页浏览该交换机全部表项，支持 IP / MAC 关键字搜索
+- 「端口」弹窗：端口视图 / 接线表，LLDP 邻居带管理地址与厂商
 - 「日志」弹窗：最近 20 次采集的成功 / 失败、条目数与耗时
+- LLDP 发现了尚未纳管的交换机 / 路由器时，列表上方提示数量并可直达网络拓扑
+
+### 网络拓扑
+
+- 拓扑图：以连线最多的已纳管交换机为起点分层排布。节点卡片——实线青色为已纳管
+  交换机，虚线紫色为未纳管交换机 / 路由器，虚线橙色为 AP，虚线灰色为终端；
+  连线两端的数字是对应端口，实线表示两端互相看到，虚线表示只有一侧上报
+- 操作：拖动空白处平移、滚轮缩放、「适应窗口」复位、可拖动节点调整位置；
+  悬停节点高亮它与相邻的节点和连线，并显示被隐藏的端口标签
+- 点击节点：已纳管交换机打开端口视图；未纳管设备打开详情——类型与判断依据、
+  Chassis MAC、厂商、管理地址及其来源（LLDP / ARP / 推断）、被哪些交换机的
+  哪个端口看到、**下挂终端清单**（IP 可点击直达网格）
+- 「发现的未纳管设备」表格：设备、类型、厂商、管理地址、下挂终端数、连接位置，
+  可按类型筛选、按名称 / 地址 / MAC 搜索；「加入管理」把该设备的名称 / 管理地址 /
+  厂商 / 连接位置带入添加交换机表单（需人工填写账号密码，保存后下一次采集生效）
+- 厂商为华为 / H3C / 思科的交换机 / 路由器 / AP 提供「加入管理」；其他厂商
+  （如锐捷）目前只能被发现，暂不支持采集
 
 ### 子网管理
 
@@ -343,13 +384,13 @@ ipam/
 │   │   ├── models.py       # 数据模型
 │   │   ├── security.py     # PBKDF2 / JWT / Fernet
 │   │   ├── settings.py     # 配置与密钥读写
-│   │   ├── collector.py    # SSH 采集 + ARP / MAC 地址表 / LLDP 解析（华为 / H3C / 思科）
+│   │   ├── collector.py    # SSH 采集 + ARP / MAC 地址表 / LLDP（简表 + 详细信息）解析（华为 / H3C / 思科）
 │   │   ├── scheduler.py    # 定时采集与启动采集
 │   │   ├── backup.py       # 备份、恢复与自动备份
 │   │   ├── oui.py          # MAC 厂商识别（数据在 oui_data.py,IEEE OUI 3.1 万条）
 │   │   └── routers/        # auth（登录 / SSO）· setup（存储 / 定时）· switches ·
-│   │                       # subnets · dashboard · timeline · search · fields ·
-│   │                       # governance · hosts · reports
+│   │                       # topology（网络拓扑）· subnets · dashboard · timeline ·
+│   │                       # search · fields · governance · hosts · reports
 │   ├── run_dev.py          # 开发环境启动（127.0.0.1:8765）
 │   ├── demo_seed.py        # 演示模式:预置演示数据并启动（127.0.0.1:8766）
 │   ├── seed_now.py         # 向本地 SQLite 灌入演示数据
@@ -364,6 +405,7 @@ ipam/
 │   └── screenshots/                  # README 界面截图（演示数据）
 └── tools/
     ├── make_release.py              # 发布副本生成（release.bat 调用）
+    ├── run_tests.py                 # 在临时副本里跑全部测试（不碰正式的数据库与配置）
     ├── build_pure_pyyaml_wheel.py   # PyYAML 纯 Python wheel 制作
     └── gen_bat.py                   # 生成 start.bat / stop.bat（GBK + CRLF）
 ```
@@ -419,6 +461,12 @@ ipam/
 | GET | `/api/switches/{sid}/ports` | 端口视图与接线表（up/down、PVID、MAC→IP、LLDP 邻居） |
 | PUT | `/api/switches/{sid}/ports/note` | 设置 / 清除端口用途备注 |
 | GET | `/api/switches/{sid}/logs` | 最近 20 条采集日志 |
+
+**网络拓扑**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/topology` | 由 LLDP 邻居计算的拓扑：已纳管交换机 `managed`、未纳管邻居 `unmanaged`（类型 / 厂商 / 管理地址及来源 `mgmt_source` / 下挂终端 `hosts` / 被谁看到 `seen_by`）、连线 `edges`（两端端口、`both_ways`）与统计 `counts`；只读，不落库 |
 
 **子网与 IP**
 
@@ -534,6 +582,27 @@ Web 端并发安全。
 **Q：恢复备份提示「数据库文件正被其他操作占用」？**
 有其他操作（采集、检测等）正在使用数据库，等几秒再点一次即可。恢复失败不会改动当前数据。
 
+**Q：网络拓扑页提示「暂无 LLDP 邻居数据」？**
+交换机没有上报 LLDP 邻居。确认交换机已全局开启 LLDP（华为 `lldp enable`，H3C V7
+`lldp global enable`、V5 `lldp enable`，思科 `lldp run`），且连接对端的端口上没有关闭
+LLDP，然后在「交换机管理」里采集一次。老设备不支持 LLDP 详细命令时仍能用简表画出拓扑，
+只是邻居没有管理地址和能力集。
+
+**Q：未纳管设备的「管理地址」显示未发现，或来源是 ARP / 推断？**
+管理地址按三级查找：邻居通过 LLDP 报了管理地址就直接用（标 LLDP）；没报则拿它的
+Chassis MAC 去 ARP 表里找（标 ARP）；再不行时，找与 Chassis MAC 同前缀、只差几位且
+就学在这个端口上的 MAC 所对应的 ARP 地址（标推断）。三级都找不到说明该设备的地址
+不在已采集交换机的 ARP 表里，「加入管理」时需要手工填写。
+
+**Q：为什么有的邻居能被发现，却没有「加入管理」按钮？**
+目前只支持采集华为 / H3C / 思科设备。其他厂商（如锐捷）和终端设备会被列出但无法
+加入管理；终端（摄像头、话机、打印机等）本身也不需要采集。
+
+**Q：采集会对交换机执行哪些命令？**
+只执行 display / show 级只读命令，一次采集一个 SSH 会话：ARP 表、MAC 地址表、
+LLDP 邻居简表、LLDP 邻居详细、端口状态各一条（H3C 另加一条 `display version`
+用于区分 Comware V5 / V7）。任一条失败只记录为「附带采集失败」，不影响其他项。
+
 ## 安全说明
 
 - `backend/config.json` 含密钥与数据库口令，请妥善保管，不要提交到代码仓库
@@ -544,14 +613,25 @@ Web 端并发安全。
 
 ## 测试
 
+推荐在临时副本里一次跑完全部测试（把 `backend/`、`frontend/` 复制到系统临时目录后
+执行，不会读写正式的 `config.json` 和数据库；服务正在运行时也可以跑）：
+
 ```bash
-cd backend
-python test_parser.py         # ARP 解析器单元测试
-python test_offline.py        # 全链路离线测试（内存 SQLite，不写文件）
-python test_restore_file.py   # 备份恢复（临时目录里的真实 SQLite 文件，覆盖 Windows 文件占用场景）
-python test_startup_collect.py # 启动即采集（配置分支 / 采集来源 / 数据库未就绪）
-python test_ssh_compat.py     # SSH 老设备兼容性测试（本地模拟 ssh-rsa-only 服务端）
+python tools/run_tests.py              # 全部 5 个测试脚本
+python tools/run_tests.py test_parser.py test_offline.py   # 只跑指定的
 ```
+
+各脚本的内容（也可以 `cd backend` 后单独运行）：
+
+| 脚本 | 覆盖内容 |
+| --- | --- |
+| `test_parser.py` | ARP / MAC 地址表 / LLDP（简表 + 详细信息）/ 端口状态解析，三家厂商及 Comware V5 回显格式，接口名规范化，能力集规范化 |
+| `test_offline.py` | 登录与强制改密、子网 / 网格 / 登记、交换机采集落库、端口视图与接线表、网络拓扑（节点归属、连线合并、ARP 关联、删除同步）、数据治理、主机监控、巡检报告、SSO、迁移与存量库补列 |
+| `test_restore_file.py` | 备份恢复（临时目录里的真实 SQLite 文件，覆盖 Windows 文件占用场景） |
+| `test_startup_collect.py` | 启动即采集（配置分支 / 采集来源 / 数据库未就绪） |
+| `test_ssh_compat.py` | SSH 老设备兼容性（本地模拟 ssh-rsa-only 服务端） |
+
+`test_parser.py` 与 `test_offline.py` 中的设备回显样例均为虚构数据。
 
 ## 许可证
 
@@ -561,6 +641,30 @@ python test_ssh_compat.py     # SSH 老设备兼容性测试（本地模拟 ssh-
 
 ## 更新记录
 
+- **v1.15.0（2026-12-05，新功能·网络拓扑与 LLDP 邻居详细信息）**
+  - 新增「网络拓扑」页：根据 LLDP 邻居还原已纳管交换机 / 未纳管邻居及其连线
+    （手写 SVG，支持平移缩放、拖动节点，连线两端标注端口；两端互见为实线、
+    单侧上报为虚线），下方列出发现的未纳管设备
+  - **ARP 与邻居自动关联**：邻居的管理地址按「LLDP 管理地址 → ARP 表匹配 Chassis MAC →
+    同前缀 MAC 推断」三级查找并标明来源；上联端口学到的 MAC 经 ARP 表换成 IP，
+    得到每台邻居交换机下挂的终端清单（终端 IP 可点击直达网格）
+  - 采集新增 LLDP 详细信息（华为 `display lldp neighbor`、H3C
+    `display lldp neighbor-information verbose`、思科 `show lldp neighbors detail`）：
+    邻居的管理地址 / Chassis MAC / 系统描述 / 能力集；设备类型与厂商自动判断
+  - 「加入管理」：华为 / H3C / 思科的未纳管交换机，名称 / 管理地址 / 厂商 / 连接位置
+    自动带入添加交换机表单（只预填，不自动登录邻居设备）；交换机管理页提示未纳管数量
+  - H3C 采集按 `display version` 识别 Comware 版本：V5 及更早版本使用
+    `display brief interface`、`display lldp neighbor-information list` 等旧命令写法
+    （按 H3C 命令手册的回显格式适配并有用例覆盖，尚未在 V5 真机上验证）
+  - 端口视图：LLDP 邻居显示管理地址与厂商；同一 IP 出现在多台交换机 ARP 表时
+    不再重复显示
+  - 数据库：`lldp_neighbors` 表新增 4 个可空列（管理地址 / Chassis / 能力集 / 系统描述），
+    升级后首次启动自动补列，存量数据不变
+  - 新增接口 `GET /api/topology`；新增 `tools/run_tests.py`（在临时副本里跑全部测试，
+    不读写正式的配置与数据库）；测试新增拓扑、存量库补列、Comware V5 回显等用例，
+    测试样例统一改为虚构数据
+  - 修正 SSO 用例依赖本机已配置 `sso_secret` 的问题（未配置门户登录的环境下该用例会失败）
+  - README：新增「网络拓扑」说明、接口、常见问题与界面截图；菜单由 7 个页面变为 8 个
 - **文档更新（2026-12-05，仅文档，程序无变化）**
   - README 新增「简介」「功能总览」，GitHub 仓库补齐简介（About）与 topics
   - README 新增「界面预览」（5 张截图，`docs/screenshots/`，内容为虚构演示数据）
