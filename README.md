@@ -4,6 +4,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![SQLite / MySQL](https://img.shields.io/badge/SQLite%20%C2%B7%20MySQL-4479A1?logo=sqlite&logoColor=white)
 ![离线部署](https://img.shields.io/badge/%E7%A6%BB%E7%BA%BF%E9%83%A8%E7%BD%B2-%E5%8F%AF%E7%94%A8-2EA44F)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 轻量级 IP 地址管理（IPAM）系统：交换机 SSH 自动采集 ARP 表（IP / MAC / VLAN / 接口），
 以 **16×16 网格** 直观展示每个 /24 网段的 IP 占用情况。
@@ -44,6 +45,25 @@
 | 部署与存储 | 默认 SQLite，可切换 MySQL 并迁移数据；离线依赖包；一键启动 / 停止 / 发布副本脚本 |
 
 各功能的详细说明见下方「核心特性」，日常操作见《[系统操作手册](docs/操作手册.md)》。
+
+## 界面预览
+
+> 截图来自一套演示数据，网段、设备、人名均为虚构。
+
+**仪表盘**：资源总览、改 IP 提醒、运行告警（IP 冲突 / 已登记设备离线 / 端口状态变化）
+与最近 24 小时的设备上下线通知
+
+![仪表盘](docs/screenshots/dashboard.png)
+
+| 子网网格（16×16） | 端口视图 / 接线表 |
+| --- | --- |
+| ![子网网格](docs/screenshots/grid.png) | ![端口视图](docs/screenshots/ports.png) |
+| 每个 /24 网段一块网格：绿色在线、蓝色已登记、橙色已保留、红色离线（曾出现、当前不在线）；红框带角标的是 IP 冲突地址 | 端口 → 终端 MAC（IP · 厂商）与 LLDP 邻居、up/down 状态；「用途备注」列可标注端口用途 |
+
+| 子网管理（按交换机浏览 VLAN） | 数据治理 |
+| --- | --- |
+| ![子网管理](docs/screenshots/subnets.png) | ![数据治理](docs/screenshots/governance.png) |
+| 每台交换机发现的 VLAN、在线地址数与关联网段，点击直达网格视图 | 全部设备明细，点击单元格在线完善登记；登记率与离线超期统计，支持筛选与导出 |
 
 ## 核心特性
 
@@ -308,6 +328,7 @@ ipam/
 ├── start.bat               # Windows 一键启动:自动装依赖 → 选监听地址 → 后台启动
 ├── stop.bat                # 停止服务
 ├── release.bat             # 生成发布副本（等同 python tools/make_release.py）
+├── LICENSE                 # MIT 许可证
 ├── wheels/                 # 离线依赖包（Python 3.10~3.15 · 64 位;不入 git）
 ├── backend/
 │   ├── run.py              # 启动入口:python run.py
@@ -339,7 +360,8 @@ ipam/
 │   └── js/app.js
 ├── docs/
 │   ├── 操作手册.md / 操作手册.docx   # 系统操作手册
-│   └── make_manual_docx.py           # 生成 docx
+│   ├── make_manual_docx.py           # 生成 docx
+│   └── screenshots/                  # README 界面截图（演示数据）
 └── tools/
     ├── make_release.py              # 发布副本生成（release.bat 调用）
     ├── build_pure_pyyaml_wheel.py   # PyYAML 纯 Python wheel 制作
@@ -531,10 +553,18 @@ python test_startup_collect.py # 启动即采集（配置分支 / 采集来源 /
 python test_ssh_compat.py     # SSH 老设备兼容性测试（本地模拟 ssh-rsa-only 服务端）
 ```
 
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)：任何人可以自由使用、修改、分发和商用（包括
+闭源商业使用），唯一要求是在软件副本中保留版权声明与许可声明。软件按"原样"提供，
+不附带任何形式的担保。
+
 ## 更新记录
 
 - **文档更新（2026-12-05，仅文档，程序无变化）**
   - README 新增「简介」「功能总览」，GitHub 仓库补齐简介（About）与 topics
+  - README 新增「界面预览」（5 张截图，`docs/screenshots/`，内容为虚构演示数据）
+  - 新增 `LICENSE`，采用 MIT 许可证（允许修改、分发与商用）
   - 补充统一门户单点登录说明（v1.14.0 引入，此前未写入文档）
   - 修正与代码不符的旧内容：左侧菜单实为 7 个页面；存储切换支持迁移全部业务数据；
     采集语义为增量升级（旧文误写为先清空再写入）；目录结构补齐 routers / tools / docs；
