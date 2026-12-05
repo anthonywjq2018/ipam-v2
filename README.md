@@ -1,7 +1,49 @@
 # Nebula IPAM — Web 版 IP 地址管理系统
 
+![Python](https://img.shields.io/badge/Python-3.10~3.15-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![SQLite / MySQL](https://img.shields.io/badge/SQLite%20%C2%B7%20MySQL-4479A1?logo=sqlite&logoColor=white)
+![离线部署](https://img.shields.io/badge/%E7%A6%BB%E7%BA%BF%E9%83%A8%E7%BD%B2-%E5%8F%AF%E7%94%A8-2EA44F)
+
 轻量级 IP 地址管理（IPAM）系统：交换机 SSH 自动采集 ARP 表（IP / MAC / VLAN / 接口），
 以 **16×16 网格** 直观展示每个 /24 网段的 IP 占用情况。
+
+## 简介
+
+内网的 IP 地址分配，很多团队还在靠 Excel 台账：哪个地址分给了谁、哪些已经空出来、
+哪台设备私自改了 IP 引起冲突、人员离职后地址有没有释放——表格全靠人工维护，
+时间一长就和实际情况对不上。
+
+**Nebula IPAM** 换了个思路，让交换机来回答这些问题：它定时通过 SSH 登录交换机，
+读取 ARP 表、MAC 地址表、LLDP 邻居和端口状态，再把**交换机实际看到的**和
+**人工登记的**放进同一张 **16×16 网格**——每个 /24 网段一块，绿色是在线、
+蓝色是已登记、红色是曾经出现但当前离线，整个网段的情况一眼看清。地址的上线、
+离线、改 IP、端口断连、IP 冲突等变化会被自动记录，并汇总到仪表盘。
+
+它的特点是**轻**：单机运行，默认使用本地 SQLite，前端不依赖任何外部 CDN，
+可以完全离线部署在一台内网机器上（Windows 双击 `start.bat` 即可，其他系统用
+`python run.py`）。适合企业办公网、校园网、楼宇弱电等场景——只要网络里有
+可 SSH 管理的华为 / H3C / 思科交换机，又不想为 IP 管理单独引入重型商业平台，
+就可以直接用起来。
+
+## 功能总览
+
+| 模块 | 主要能力 |
+| --- | --- |
+| 自动采集 | SSH 读取交换机 ARP 表（华为 / H3C / 思科）、MAC 地址表、LLDP 邻居与端口状态；定时采集、启动即采集；新发现的网段自动建子网 |
+| 网格可视化 | 每个 /24 网段一块 16×16 网格，在线 / 已登记 / 已保留 / 离线 / 网关分色；悬停看详情、点击登记；按交换机 / VLAN / IP 快速定位 |
+| 变更与告警 | IP 冲突检测；设备上线 / 离线通知；改 IP 提醒（需人工确认）；端口 up/down 变化告警；每个 IP 的设备时间线 |
+| 设备识别 | 内嵌 IEEE OUI 数据（3.1 万条前缀）识别 MAC 厂商 |
+| IP 登记 | 主机名 / 描述 / 保留标记；内置房间号、使用人、处室单位、终端类型字段，可自定义增删；CSV 批量导入导出；离线地址一键清除 |
+| 端口视图 | 交换机端口接线表：up/down、PVID、终端 MAC→IP、LLDP 邻居；端口用途备注 |
+| 数据治理 | 全部设备明细表、在线完善登记、登记率统计、离线超期统计、组合筛选与 CSV 导出 |
+| 主机监控 | TCP 探活（tcping）监控服务器 / 打印机等不经采集交换机的设备 |
+| 巡检报告 | 周期性运维快照（新增 / 下线设备、离线超期、冲突、改 IP、网段健康、采集状况），可导出 HTML |
+| 备份恢复 | 一键导出 / 恢复整库、定时自动备份、恢复前自动留存当前状态 |
+| 安全与登录 | 首次登录强制改密；JWT 登录；交换机口令加密存储；可选的统一门户单点登录 |
+| 部署与存储 | 默认 SQLite，可切换 MySQL 并迁移数据；离线依赖包；一键启动 / 停止 / 发布副本脚本 |
+
+各功能的详细说明见下方「核心特性」，日常操作见《[系统操作手册](docs/操作手册.md)》。
 
 ## 核心特性
 
@@ -10,6 +52,9 @@
   一并迁移过去——逐表复制 + 行数校验 + 失败自动回退，采集加锁防并发不一致）
 - **首次登录强制改密**：初始账号 `admin / Admin@123`，登录后必须修改密码
 - **改密后选择存储方案**：引导式选择 本地 SQLite（推荐）或 MySQL（集中部署）
+- **统一门户单点登录（可选）**：在 `backend/config.json` 中配置 `sso_secret` 后，可从统一门户
+  携带短时票据进入（`#/sso?ticket=…`），校验通过即自动登录，首次进入的用户名自动创建账号；
+  未配置时该入口关闭，账号密码登录不受影响（`POST /api/auth/sso`）
 - **ARP 自动采集**：华为 `display arp all` / H3C `display arp all` / 思科 `show ip arp`
 - **定时采集**：按间隔自动采集所有启用的交换机，无需人工点击
 - **启动即采集**：服务启动后立即执行一轮 ARP 采集（默认开启，系统设置可关；
@@ -81,7 +126,7 @@
 
 | 层 | 技术 |
 | --- | --- |
-| 后端 | Python 3.8+ · FastAPI · SQLAlchemy 2.0 · Netmiko |
+| 后端 | Python 3.10+ · FastAPI · SQLAlchemy 2.0 · Netmiko |
 | 存储 | SQLite（默认） / MySQL 5.7+（备选，PyMySQL） |
 | 前端 | 原生 HTML/CSS/JS（无框架、无 CDN 依赖） |
 | 认证 | JWT · PBKDF2 口令哈希 · Fernet 交换机口令加密 |
@@ -116,6 +161,10 @@ python run.py            # 默认 0.0.0.0:8765，可用环境变量 IPAM_PORT �
 解析闭环测试。
 
 > 注意：32 位 Python 无法使用本包（显示 `32-bit` 时请改装 64 位 Python）。
+>
+> `wheels/` 体积较大，**不随 git 仓库分发**——从 GitHub 克隆的源码不含该目录，
+> 有网络时首次 `start.bat` 会自动改为在线安装；需要离线部署时，请在能上网的
+> 机器上用下面的命令生成后再随项目一起拷贝。
 
 在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整，
 多版本就多跑几次，wheel 文件名不同会自动共存）：
@@ -152,14 +201,16 @@ python -m pip download -r backend/requirements.txt -d wheels \
 3. **选择存储方案**：
    - **本地 SQLite（默认·推荐）**：零配置，直接进入系统，数据保存在 `backend/data/ipam.db`
    - **MySQL（备选）**：填写主机 / 端口 / 用户名 / 密码 / 库名，可先「测试连接」；
-     库不存在时自动创建，当前账号（含已改的密码）自动同步过去
+     库不存在时自动创建，当前账号（含已改的密码）自动同步过去；可勾选
+     「同时迁移当前 SQLite 的全部业务数据」（默认勾选，详见「存储方案切换」）
 4. 进入系统：在「交换机管理」添加交换机并点击「采集」——采集完成后，新发现的
    /24 网段会**自动加入「子网管理」并生成网格视图**；也可以在「子网管理」手动
    添加网段（掩码支持 /20 ~ /24）
 
 ## 页面说明
 
-登录后左侧菜单固定为：**仪表盘 → 交换机管理 → 子网管理 → 系统设置**。
+登录后左侧菜单依次为：**仪表盘 → 交换机管理 → 子网管理 → 数据治理 →
+主机监控 → 巡检报告 → 系统设置**。
 
 ### 仪表盘
 
@@ -202,50 +253,97 @@ python -m pip download -r backend/requirements.txt -d wheels \
 - 悬停格子查看 IP / MAC / VLAN / 接口 / 来源 / 采集时间与登记信息
 - 点击格子可登记主机名、描述，或设为已登记 / 已保留 / 释放
 
+### 数据治理
+
+- 以行列形式展示全部设备（IP / 在线状态 / 子网 / MAC·厂商 / 登记状态 / 主机名 /
+  自定义字段），未登记的排在前面；点击单元格**在线完善登记**（回车保存，保存即自动登记）
+- 登记率总览（全局 + 分子网进度条）与离线超期统计（阈值 7~90 天可选，一键筛选）
+- 按子网 / 登记状态 / 在线状态 / 关键词过滤，分页浏览，导出当前筛选结果 CSV
+
+### 主机监控
+
+- 导入主机列表 CSV（IP / 端口 / 名称，首行表头可省略；重复 IP+端口 自动更新名称），
+  也可单台添加、删除与行内改名；提供导入模板下载
+- 通过 TCP 连接探测（tcping）在线状态，覆盖服务器 / 打印机等不经采集交换机的设备；
+  支持立即检测（全部或指定主机）与定时检测（间隔可配），状态筛选与搜索
+
+### 巡检报告
+
+- 周期性运维快照：概览统计 + 本期新增 / 下线设备 + 离线超期清单 + IP 冲突 +
+  改 IP 记录 + 各网段健康（占用率 / 登记率）+ 采集状况
+- 手动一键生成，或按周期自动生成（周期 / 保留份数可配）；网页查看、
+  导出独立 HTML（浏览器打开可直接打印成 PDF）
+
 ### 系统设置
 
 - **定时采集**：启用后按设定间隔（分钟）自动采集所有「启用」状态的交换机；
   采集效果与手动一致（保留历史、离线标红、自动建网段）；保存并启用后立即执行一轮
+- **启动采集**：服务每次启动后是否立即执行一轮采集（默认开启；定时采集启用时
+  由其首轮承担，不重复执行）
 - **字段管理**：维护 IP 登记的扩展字段（内置 房间号 / 使用人 / 处室单位 / 终端类型），
   支持添加、改名、停用、删除；字段显示在 IP 登记弹窗、悬停详情与 CSV 导出中，
   停用 / 删除字段不影响已录入的数据
 - 数据存储方案查看与切换（SQLite ↔ MySQL）、修改密码、系统信息
+- **备份与恢复**：导出备份文件、从备份文件恢复、自动备份设置（开关 / 间隔 / 保留份数），
+  以及备份列表的下载与删除
 
 ## 存储方案切换
 
-进入 **系统设置 → 数据存储方案** 可随时切换：
+进入 **系统设置 → 数据存储方案** 可随时切换（首次登录后的引导页是同一个界面）：
 
-- 切换时自动迁移当前管理员账号（密码保持不变）
-- 子网、交换机等业务数据**不会**自动迁移，切换前请自行备份导出
-- 配置了 MySQL 但连接失败时，系统自动回退本地 SQLite 并在界面提示
+- **SQLite → MySQL**：填写连接信息，库不存在时自动创建；勾选「同时迁移当前 SQLite 的
+  全部业务数据」（默认勾选）后，账号 / 交换机 / 子网 / ARP / 登记 / 端口备注 /
+  巡检报告按依赖顺序逐表复制并校验行数。迁移期间持有采集锁，任一步失败自动
+  回退 SQLite，原库不受影响
+- **MySQL → SQLite**：切回本地 SQLite 文件（`backend/data/ipam.db`），当前账号
+  （含密码）自动同步过去；本地文件保留的是切走之前的数据，MySQL 期间新增的
+  数据不会带回
+- 数据迁移仅支持「从当前 SQLite 库迁出」；配置了 MySQL 但连接失败时，系统自动
+  回退本地 SQLite 并在界面提示
 
 ## 目录结构
 
 ```
 ipam/
+├── start.bat               # Windows 一键启动:自动装依赖 → 选监听地址 → 后台启动
+├── stop.bat                # 停止服务
+├── release.bat             # 生成发布副本（等同 python tools/make_release.py）
+├── wheels/                 # 离线依赖包（Python 3.10~3.15 · 64 位;不入 git）
 ├── backend/
-│   ├── run.py              # 启动入口
+│   ├── run.py              # 启动入口:python run.py
 │   ├── requirements.txt
-│   ├── config.json         # 运行时生成：密钥 + 存储方案（勿提交到 git）
+│   ├── config.json         # 运行时生成:密钥、存储方案等（勿提交到 git）
 │   ├── data/ipam.db        # SQLite 数据文件（默认存储）
 │   ├── backups/            # 自动备份与恢复前快照（运行时生成）
-│   ├── logs/ipam.log       # 服务端日志（运行时生成，5MB × 3 份滚动）
+│   ├── logs/ipam.log       # 服务端日志（运行时生成,5MB × 3 份滚动）
 │   ├── app/
 │   │   ├── main.py         # FastAPI 入口 + 静态托管
-│   │   ├── db.py           # 引擎管理（SQLite 默认 / MySQL 切换与回退）
-│   │   ├── models.py       # users / switches / subnets / ip_records / arp_entries / collect_logs
+│   │   ├── db.py           # 引擎管理（SQLite 默认 / MySQL 切换、数据迁移与回退）
+│   │   ├── models.py       # 数据模型
 │   │   ├── security.py     # PBKDF2 / JWT / Fernet
-│   │   ├── collector.py    # SSH 采集 + ARP 解析（华为 / H3C / 思科）
-│   │   └── routers/        # setup(存储) / auth / switches / subnets(含 tree) / dashboard
-│   ├── seed_now.py         # 演示数据生成（可选）
-│   ├── test_offline.py     # 离线端到端测试（无需 MySQL）
-│   ├── test_restore_file.py # 备份恢复测试（临时目录里的真实 SQLite 文件）
-│   ├── test_parser.py      # ARP 解析器测试
-│   └── test_ssh_compat.py  # SSH 老设备兼容性测试（paramiko 版本回归）
-└── frontend/
-    ├── index.html
-    ├── css/style.css       # 亮色主题
-    └── js/app.js
+│   │   ├── settings.py     # 配置与密钥读写
+│   │   ├── collector.py    # SSH 采集 + ARP / MAC 地址表 / LLDP 解析（华为 / H3C / 思科）
+│   │   ├── scheduler.py    # 定时采集与启动采集
+│   │   ├── backup.py       # 备份、恢复与自动备份
+│   │   ├── oui.py          # MAC 厂商识别（数据在 oui_data.py,IEEE OUI 3.1 万条）
+│   │   └── routers/        # auth（登录 / SSO）· setup（存储 / 定时）· switches ·
+│   │                       # subnets · dashboard · timeline · search · fields ·
+│   │                       # governance · hosts · reports
+│   ├── run_dev.py          # 开发环境启动（127.0.0.1:8765）
+│   ├── demo_seed.py        # 演示模式:预置演示数据并启动（127.0.0.1:8766）
+│   ├── seed_now.py         # 向本地 SQLite 灌入演示数据
+│   └── test_*.py           # 测试脚本（见「测试」）
+├── frontend/
+│   ├── index.html
+│   ├── css/style.css       # 亮色主题
+│   └── js/app.js
+├── docs/
+│   ├── 操作手册.md / 操作手册.docx   # 系统操作手册
+│   └── make_manual_docx.py           # 生成 docx
+└── tools/
+    ├── make_release.py              # 发布副本生成（release.bat 调用）
+    ├── build_pure_pyyaml_wheel.py   # PyYAML 纯 Python wheel 制作
+    └── gen_bat.py                   # 生成 start.bat / stop.bat（GBK + CRLF）
 ```
 
 ## IP 状态说明
@@ -264,42 +362,108 @@ ipam/
 
 ## API 一览
 
-错误统一返回 `{"code": "...", "detail": "..."}`；除标注外均需请求头
-`Authorization: Bearer <JWT>`（登录接口获取）。
+错误统一返回 `{"code": "...", "detail": "..."}`；除标注「免认证」的接口外，均需请求头
+`Authorization: Bearer <JWT>`（登录或单点登录接口获取）。接口按模块分组：
+
+**认证**
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/api/auth/login` | 登录，返回 JWT 与引导状态（免认证） |
+| POST | `/api/auth/sso` | 统一门户单点登录：校验票据并换发 token（免认证；未配置 `sso_secret` 时返回 400） |
 | GET | `/api/auth/me` | 当前用户信息 |
 | POST | `/api/auth/change-password` | 修改密码（需旧密码） |
+
+**初始化与系统设置**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
 | GET | `/api/setup/status` | 存储与数据库运行状态（免认证） |
 | POST | `/api/setup/test` | 测试 MySQL 连接（不落盘、不切换） |
-| POST | `/api/setup/storage` | 选择 / 切换存储方案 |
-| POST | `/api/setup/scheduler` | 保存定时采集配置（enabled / interval_min） |
-| GET | `/api/fields` | IP 登记字段定义列表 |
-| POST | `/api/fields` | 添加字段 |
-| PUT | `/api/fields/{fid}` | 改名 / 启停字段 |
-| DELETE | `/api/fields/{fid}` | 删除字段定义（数据保留） |
-| GET | `/api/switches` | 交换机列表（含最近采集状态、ARP 条目数） |
-| POST | `/api/switches` | 添加交换机 |
-| PUT | `/api/switches/{sid}` | 编辑交换机（密码留空表示不修改） |
-| DELETE | `/api/switches/{sid}` | 删除交换机（连同 ARP 与日志） |
+| POST | `/api/setup/storage` | 选择 / 切换存储方案（`type`、连接信息、`migrate_data`） |
+| POST | `/api/setup/scheduler` | 保存定时采集配置（`enabled` / `interval_min` / `collect_on_start`） |
+| GET / POST | `/api/fields` | IP 登记字段定义：列表 / 添加 |
+| PUT / DELETE | `/api/fields/{fid}` | 字段改名、启停 / 删除（已录入的数据保留） |
+
+**交换机**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET / POST | `/api/switches` | 交换机列表（含最近采集状态、ARP 条目数）/ 添加 |
+| PUT / DELETE | `/api/switches/{sid}` | 编辑（密码留空表示不修改）/ 删除（连同 ARP 与日志） |
 | POST | `/api/switches/test` | SSH 连接测试 |
-| POST | `/api/switches/{sid}/collect` | 立即采集 ARP（覆盖式更新，自动创建未登记的 /24 网段） |
-| GET | `/api/switches/{sid}/entries` | ARP 表项分页：`?page&size&keyword` |  
-| GET | `/api/switches/{sid}/ports` | 端口视图与接线表（up/down、MAC→IP、LLDP 邻居） |  
-| GET | `/api/switches/{sid}/logs` | 最近 20 条采集日志 |  
-| GET | `/api/subnets` | 子网列表（含用量 / 占用率统计） |  
-| GET | `/api/subnets/tree` | 按交换机分组的 VLAN → 关联网段视图 |  
-| POST | `/api/subnets` | 添加子网 |  
-| PUT | `/api/subnets/{sid}` | 编辑子网（网段不可修改） |  
-| DELETE | `/api/subnets/{sid}` | 删除子网（连同手工登记信息） |  
-| GET | `/api/subnets/{sid}/grid` | 16×16 网格数据（按 /24 分块，含 nav 跨子网切换数据） |  
-| PATCH | `/api/subnets/{sid}/ips/{ip}` | 登记单个 IP（含扩展字段 fields） |  
-| POST | `/api/subnets/import` | CSV 批量导入 IP 登记信息（multipart 文件上传） |  
-| GET | `/api/subnets/{sid}/export` | 导出 CSV（UTF-8 BOM，Excel 友好） |  
-| GET | `/api/search` | 全局搜索：`?q=`（IP 前缀 / MAC / 主机名 / 字段值） |  
+| POST | `/api/switches/{sid}/collect` | 立即采集 ARP（增量升级，消失的地址标记离线；自动创建未登记的 /24 网段） |
+| GET | `/api/switches/{sid}/entries` | ARP 表项分页：`?page&size&keyword` |
+| GET | `/api/switches/{sid}/ports` | 端口视图与接线表（up/down、PVID、MAC→IP、LLDP 邻居） |
+| PUT | `/api/switches/{sid}/ports/note` | 设置 / 清除端口用途备注 |
+| GET | `/api/switches/{sid}/logs` | 最近 20 条采集日志 |
+
+**子网与 IP**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET / POST | `/api/subnets` | 子网列表（含用量 / 占用率统计）/ 添加 |
+| PUT / DELETE | `/api/subnets/{sid}` | 编辑（网段不可修改）/ 删除（连同手工登记信息） |
+| GET | `/api/subnets/tree` | 按交换机分组的 VLAN → 关联网段视图 |
+| GET | `/api/subnets/{sid}/grid` | 16×16 网格数据（按 /24 分块，含跨子网切换数据） |
+| PATCH | `/api/subnets/{sid}/ips/{ip}` | 登记单个 IP（含扩展字段 `fields`） |
+| DELETE | `/api/subnets/{sid}/ips/{ip}` | 清除离线地址：删除离线记录、登记信息与上下线历史（在线地址返回 409） |
+| POST | `/api/subnets/import` | CSV 批量导入 IP 登记信息（multipart 文件上传） |
+| GET | `/api/subnets/{sid}/export` | 导出 CSV（UTF-8 BOM，Excel 友好） |
+
+**仪表盘 · 检索 · 时间线**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
 | GET | `/api/stats` | 仪表盘统计 |
+| GET | `/api/stats/alerts` | 运行告警：IP 冲突 + 已登记设备离线 |
+| GET | `/api/stats/notifications` | 设备上下线通知：最近 24 小时，分页（`?page&size`） |
+| GET | `/api/stats/mac-changes` | 改 IP 提醒列表 |
+| POST | `/api/stats/mac-changes/{cid}/confirm` | 人工确认一条改 IP 提醒（确认后不再提示，记录保留） |
+| GET | `/api/search` | 全局搜索：`?q=`（IP 前缀 / MAC / 主机名 / 描述 / 扩展字段值） |
+| GET | `/api/timeline` | 按 IP 查询设备时间线（上线 / 离线 / MAC 变更，新事件在前） |
+
+**数据治理**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/governance/stats` | 登记率与离线超期总览（全局 + 分子网，`days` 为超期阈值） |
+| GET | `/api/governance/ips` | 设备明细分页（未登记在前；按子网 / 登记状态 / 在线状态 / 关键词筛选） |
+| GET | `/api/governance/export` | 导出当前筛选结果 CSV |
+
+**主机监控**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET / POST | `/api/hosts` | 主机列表 / 添加 |
+| PUT / DELETE | `/api/hosts/{hid}` | 修改 / 删除 |
+| POST | `/api/hosts/import` | CSV 批量导入（列顺序：IP、端口、名称） |
+| GET | `/api/hosts/template` | 导入模板下载 |
+| POST | `/api/hosts/check` | 立即检测：全部启用主机，或 `ids=1,2,3` 指定 |
+| POST | `/api/hosts/clear` | 清空主机列表 |
+| GET / POST | `/api/hosts/config` | 定时检测配置的查看 / 保存 |
+
+**巡检报告**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/reports` | 报告列表 |
+| POST | `/api/reports/generate` | 立即生成一期报告 |
+| GET | `/api/reports/{rid}` | 报告详情 |
+| GET | `/api/reports/{rid}/export` | 导出独立 HTML（浏览器打开可打印为 PDF） |
+| DELETE | `/api/reports/{rid}` | 删除报告 |
+| GET / POST | `/api/reports/config` | 自动生成配置的查看 / 保存（开关 / 周期天数 / 保留份数） |
+
+**备份与恢复**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/backup/list` | 备份列表 |
+| GET | `/api/backup/export` | 导出整库备份（zip：SQLite 快照 + 密钥 + manifest） |
+| GET | `/api/backup/download/{name}` | 下载备份文件 |
+| POST | `/api/backup/restore` | 从备份文件恢复（multipart 文件上传；恢复前自动保存当前状态快照） |
+| DELETE | `/api/backup/{name}` | 删除某个备份 |
+| GET / POST | `/api/backup/config` | 自动备份配置的查看 / 保存（`enabled` / `interval_hours` / `keep`） |
 
 ## 常见问题
 
@@ -335,8 +499,10 @@ ipam/
 **Q：如何修改监听端口？**
 `set IPAM_PORT=9000 && python run.py`（Windows）或 `IPAM_PORT=9000 python run.py`（Linux）。
 
-**Q：多人同时采集会冲突吗？**
-不会。每次采集为覆盖式更新（先清空该交换机旧 ARP 记录再写入），Web 端并发安全。
+**Q：多次采集或多人同时采集会冲突吗？**
+不会。每次采集按「增量升级」处理：新地址插入、已有地址更新并标记在线，本次未出现
+的地址保留并标记离线（历史不删除）。手动采集与定时采集在同一把互斥锁内串行执行，
+Web 端并发安全。
 
 **Q：页面提示「服务器内部错误」，日志在哪里？**
 服务端日志在 `backend/logs/ipam.log`（随服务运行自动生成，5MB × 3 份滚动），
@@ -350,6 +516,8 @@ ipam/
 
 - `backend/config.json` 含密钥与数据库口令，请妥善保管，不要提交到代码仓库
 - 交换机 SSH 口令使用 Fernet 对称加密存储，接口永不回显
+- 启用统一门户单点登录时，`sso_secret` 同时保存在门户与本系统的 `config.json` 中，
+  两边必须一致，同样不要外泄
 - 建议 仅在内网部署；如需公网访问请自行增加 HTTPS 反向代理
 
 ## 测试
@@ -365,6 +533,13 @@ python test_ssh_compat.py     # SSH 老设备兼容性测试（本地模拟 ssh-
 
 ## 更新记录
 
+- **文档更新（2026-12-05，仅文档，程序无变化）**
+  - README 新增「简介」「功能总览」，GitHub 仓库补齐简介（About）与 topics
+  - 补充统一门户单点登录说明（v1.14.0 引入，此前未写入文档）
+  - 修正与代码不符的旧内容：左侧菜单实为 7 个页面；存储切换支持迁移全部业务数据；
+    采集语义为增量升级（旧文误写为先清空再写入）；目录结构补齐 routers / tools / docs；
+    API 一览由 30 个接口更新为全部接口并按模块分组；Python 版本更正为 3.10+；
+    注明 `wheels/` 不随 git 仓库分发
 - **v1.14.8（2026-11-30，修复·备份恢复失败 + 服务端日志）**
   - 修复：在 Windows 上恢复任何备份都会失败（页面提示「服务器内部错误，
     请查看服务端日志」）。原因是恢复的最后一步要用备份里的文件替换当前数据库
