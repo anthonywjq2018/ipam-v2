@@ -30,9 +30,11 @@ MANIFEST = "版本信息.txt"
 RELEASE_JSON = "release.json"
 MARK = "本目录由 tools/make_release.py 生成"
 
-# 运行数据与密钥（相对项目根目录），绝不外带
+# 运行数据与密钥（相对项目根目录），绝不外带。
+# 根目录下若已有《版本信息.txt》/ release.json，只能是以前生成的（比如在一个发布目录里
+# 又跑了一次本脚本），不能当项目文件带走——否则清单里记的会是它自己的旧校验值
 EXACT = {".git", "backend/config.json", "backend/data", "backend/backups",
-         "backend/logs"}
+         "backend/logs", MANIFEST, RELEASE_JSON}
 # 任意层级都跳过的目录名 / 文件名通配
 SKIP_DIRS = {"__pycache__", ".venv", "venv", ".pytest_cache", ".idea", ".vscode"}
 SKIP_FILES = ("*.pyc", "*.pyo", "*.log", "*.db", "*.db.bak", "*.db-wal", "*.db-shm",

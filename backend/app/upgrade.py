@@ -267,7 +267,8 @@ def _verify_manifest(new_dir, manifest, staged):
         return False
     expected = {}
     for e in entries:
-        if isinstance(e, dict) and e.get("path"):
+        # 清单自己不参与校验：它装不下自己的校验值
+        if isinstance(e, dict) and e.get("path") and e["path"] != MANIFEST:
             expected[str(e["path"])] = str(e.get("sha256") or "")
     missing = sorted(p for p in expected if p not in staged)
     if missing:

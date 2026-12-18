@@ -242,6 +242,17 @@ def test_inspect(upgrade, base):
     e = err_of(upgrade.inspect_package, b"")
     check("空内容", e is not None and e[0] == 400, e)
 
+    # 清单把自己也列了进去（校验值必然对不上）：应当跳过清单自身
+    selftree = build_tree(base / "selftree")
+    write_manifest(selftree)
+    mf = selftree / "release.json"
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    data["files"].append({"path": "release.json", "size": 1, "sha256": "0" * 64})
+    mf.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    rec = upgrade.inspect_package(zip_tree(selftree, base / "self.zip").read_bytes())
+    check("清单里列了它自己：跳过清单自身，其余照常校验", rec["verified"] is True and rec["version"] == "9.9.9")
+    (base / "self.zip").unlink()
+
     # 旧式发布包：没有 release.json
     old = build_tree(base / "oldtree")
     (old / "版本信息.txt").write_text(
@@ -281,7 +292,7 @@ def test_inspect(upgrade, base):
 
 # ================================================================
 def test_helper(helper, base):
-    print("[3] 执行器的文件与进程操作")
+    print("[4] 执行器的文件与进程操作")
     log = lambda msg: None
     install, new, old = base / "h-install", base / "h-new", base / "h-old"
     for d in ("backend/app", "backend/data"):
@@ -386,8 +397,45 @@ def test_helper(helper, base):
 
 
 # ================================================================
+def test_release_tool(upgrade):
+    """tools/make_release.py：发布副本收哪些文件、「升级说明」怎么提取（与本模块里的同名函数一致）。"""
+    print("[3] 发布清单的生成")
+    spec = importlib.util.spec_from_file_location("make_release", str(SRC_ROOT / "tools" / "make_release.py"))
+    mr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mr)
+    saved = mr.ROOT
+    try:
+        mr.ROOT = build_tree(tmpdir("ipam-upg-rel-"), "1.15.9")
+        (mr.ROOT / "release.json").write_text('{"stale": true}', encoding="utf-8")
+        (mr.ROOT / "版本信息.txt").write_text("stale", encoding="utf-8")
+        (mr.ROOT / "backend" / "config.json").write_text('{"secret_key": "HACK"}', encoding="utf-8")
+        (mr.ROOT / "backend" / "data").mkdir()
+        (mr.ROOT / "backend" / "data" / "ipam.db").write_bytes(b"db")
+        (mr.ROOT / "backend" / "app" / "__pycache__").mkdir()
+        (mr.ROOT / "backend" / "app" / "__pycache__" / "m.pyc").write_bytes(b"x")
+        files, _skipped = mr.collect()
+        names = [p.as_posix() for p in files]
+        check("发布副本不带运行数据、密钥与字节码", "backend/config.json" not in names
+              and not any(n.startswith(("backend/data/", "backend/app/__pycache__/")) for n in names), names)
+        check("发布副本不带上次生成的清单文件", "release.json" not in names and "版本信息.txt" not in names, names)
+        check("发布副本带上了升级执行器", "tools/upgrade_apply.py" in names)
+        readme = SAMPLE_README.replace("9.9.9", "1.15.9").replace("9.9.8", "1.15.8")
+        (mr.ROOT / "README.md").write_text(readme, encoding="utf-8")
+        notes = mr.release_notes(readme, "1.15.9")
+        check("make_release 与 upgrade.release_notes 提取结果一致", notes == upgrade.release_notes(readme, "1.15.9")
+              and notes and "新增「演示功能」" in notes[0], notes)
+        write_manifest(mr.ROOT, "1.15.9", notes)
+        staged = sorted(p.relative_to(mr.ROOT).as_posix() for p in mr.ROOT.rglob("*")
+                        if p.is_file() and p.name != "release.json")
+        check("这样生成的清单能被升级包校验接受",
+              upgrade._verify_manifest(mr.ROOT, json.loads((mr.ROOT / "release.json").read_text(encoding="utf-8")), staged) is True)
+    finally:
+        mr.ROOT = saved
+
+
+# ================================================================
 def test_api(upgrade, base):
-    print("[4] 接口（不上传真进程）")
+    print("[5] 接口（不上传真进程）")
     from fastapi.testclient import TestClient
     from app import db as dbmod
     from app import backup as bkmod
@@ -721,7 +769,7 @@ def run_cycle(port, token, zpath, label, notes=("演示升级说明一", "演示
 
 
 def test_e2e(helper):
-    print("[5] 端到端（真实子进程：上传 → 备份 → 确认 → 自动停服务、换文件、重启）")
+    print("[6] 端到端（真实子进程：上传 → 备份 → 确认 → 自动停服务、换文件、重启）")
     if not IS_WIN:
         print("  [跳过] 端到端只在 Windows 上运行")
         return
@@ -853,6 +901,7 @@ def main():
     finally:
         (upgrade_mod.ROOT_DIR, upgrade_mod.UPGRADE_DIR, upgrade_mod.STATE_FILE,
          upgrade_mod.LOG_FILE, upgrade_mod.HELPER_SRC) = saved
+    test_release_tool(upgrade_mod)
     test_helper(helper, tmpdir("ipam-upg-helper-"))
     test_api(upgrade_mod, tmpdir("ipam-upg-api-"))
     test_e2e(helper)

@@ -723,7 +723,7 @@ python tools/run_tests.py test_parser.py test_offline.py   # 只跑指定的
   - 发布目录新增 release.json（版本号、升级说明、每个文件的 SHA-256），《版本信息.txt》补充
     在线升级的做法；make_release.py 从 README「更新记录」提取该版本的升级说明写进清单
   - 系统信息里的版本号改为取服务端报告的值；/api/setup/status 新增 version 字段
-  - 新增 test_upgrade.py（159 项），含在临时目录里真实启动服务、上传升级包、验证停止 /
+  - 新增 test_upgrade.py（165 项），含在临时目录里真实启动服务、上传升级包、验证停止 /
     换文件 / 重启 / 回退 / 自动回滚的端到端用例；run_tests.py 现在把 tools/ 也复制进临时副本
   - README、操作手册同步更新
 
