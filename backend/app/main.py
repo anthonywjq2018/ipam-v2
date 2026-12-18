@@ -25,6 +25,7 @@ from .routers import subnets as subnets_router
 from .routers import switches as switches_router
 from .routers import timeline as timeline_router
 from .routers import topology as topology_router
+from .routers import upgrade as upgrade_router
 from .settings import ensure_keys
 from . import scheduler
 
@@ -47,7 +48,7 @@ async def lifespan(_app: FastAPI):
     hosts_router.stop()
 
 
-app = FastAPI(title="Nebula IPAM", version="1.15.1", lifespan=lifespan,
+app = FastAPI(title="Nebula IPAM", version="1.15.2", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -102,6 +103,7 @@ app.include_router(reports_router.router)
 app.include_router(timeline_router.router)
 app.include_router(topology_router.router)
 app.include_router(search_router.router)
+app.include_router(upgrade_router.router)
 
 app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True),
           name="frontend")

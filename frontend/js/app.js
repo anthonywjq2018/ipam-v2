@@ -2925,6 +2925,292 @@ async function openLogsModal(sw) {
 /* ============================================================
  * 视图：系统设置
  * ============================================================ */
+/* ---------------- 版本升级 ---------------- */
+function upSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+
+/* 上传升级包。用 XMLHttpRequest 是因为要看上传进度（fetch 拿不到） */
+function uploadPackage(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upgrade/inspect");
+    if (store.token) xhr.setRequestHeader("Authorization", "Bearer " + store.token);
+    xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+    xhr.onerror = () => reject(new Error("上传失败：无法连接服务器"));
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (e) { /* 不是 JSON */ }
+      if (xhr.status !== 200) {
+        if (xhr.status === 401) {
+          store.token = ""; store.user = null;
+          if (location.hash !== "#/login") location.hash = "#/login";
+        }
+        reject(new Error((data && data.detail) || "上传失败（" + xhr.status + "）"));
+        return;
+      }
+      resolve(data);
+    };
+    xhr.send(fd);
+  });
+}
+
+function probeOnce() {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 4000);
+  return fetch("/api/setup/status", { cache: "no-store", signal: ctl.signal })
+    .then(r => r.ok, () => false)
+    .finally(() => clearTimeout(timer));
+}
+
+/* 开始升级后盯着服务：先等它停下来，再等它回来，最后等执行器把结果写完 */
+async function waitUpgrade(id, onDown, timeoutMs) {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const t0 = Date.now();
+  let down = false;
+  while (Date.now() - t0 < (timeoutMs || 10 * 60 * 1000)) {
+    const up = await probeOnce();
+    if (!up) {
+      if (!down) { down = true; onDown(); }
+      await sleep(1500);
+      continue;
+    }
+    if (!down) { await sleep(1000); continue; }
+    /* 服务回来了：执行器可能还在做最后的检查，再等它把结果落定 */
+    const tend = Date.now() + 30000;
+    while (Date.now() < tend) {
+      try {
+        const st = (await api("/api/upgrade/status", { silent: true })).state;
+        if (st && st.id === id && ["done", "rolled_back", "failed"].includes(st.stage)) return st;
+      } catch (e) { /* 刚起来还没就绪 */ }
+      await sleep(1000);
+    }
+    return { id, stage: "unknown" };
+  }
+  return null;
+}
+
+/* 版本升级弹窗：选文件 → 上传并读出版本与升级说明 → 询问 → 自动备份 → 最终确认 → 执行 */
+function openUpgradeModal(refresh, opts) {
+  opts = opts || {};
+  const m = openModal({ title: opts.rollback ? "回退上一版本" : "版本升级", wide: true, body: "", footer: [] });
+  const B = m.body;
+  const foot = h('<div class="modal-foot"></div>');
+  m.root.querySelector(".modal").appendChild(foot);
+  let locked = false;            // 执行阶段：不允许关掉这个窗口
+  /* 拦截挂在 #modal-root 的捕获阶段，一定先于 openModal 自己的遮罩点击处理 */
+  const modalRoot = $("#modal-root");
+  const onClick = e => {
+    if (!document.contains(m.root)) { modalRoot.removeEventListener("click", onClick, true); return; }
+    if (locked) e.stopImmediatePropagation();
+  };
+  const onKey = e => {
+    if (!document.contains(m.root)) { document.removeEventListener("keydown", onKey, true); return; }
+    if (locked && e.key === "Escape") e.stopImmediatePropagation();
+  };
+  const onUnload = e => { e.preventDefault(); e.returnValue = ""; };
+  modalRoot.addEventListener("click", onClick, true);
+  document.addEventListener("keydown", onKey, true);
+  m.root.querySelector(".modal-x").onclick = () => { if (!locked) closeModal(); };
+
+  const btn = (text, cls, onclick, disabled) => {
+    const b = h(`<button class="btn ${cls}">${esc(text)}</button>`);
+    b.onclick = onclick;
+    if (disabled) b.disabled = true;
+    return b;
+  };
+  const setFoot = (...bs) => { foot.innerHTML = ""; bs.forEach(b => foot.appendChild(b)); };
+  const errBox = msg => {
+    const el = $("#up-err", B);
+    if (el) el.innerHTML = `<div class="up-result err" style="margin-top:12px">${esc(msg)}</div>`;
+  };
+
+  /* ① 选文件 */
+  const stepSelect = () => {
+    B.innerHTML = `
+      <div class="up-drop" id="up-drop">
+        <div class="up-drop-ico">⬆</div>
+        <div class="up-drop-main">把升级包（zip）拖到这里，或 <button class="link-btn" id="up-pick">选择文件</button></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">升级包 = 用 release.bat 生成的版本目录，整个目录压缩成一个 zip（不超过 ${esc(opts.maxUploadMb || 400)}MB）</div>
+      </div>
+      <input type="file" id="up-file" accept=".zip,application/zip" style="display:none">
+      <div id="up-err"></div>`;
+    setFoot(btn("关闭", "btn-ghost", () => m.close()));
+    const pick = f => { if (f) stepUpload(f); };
+    $("#up-pick", B).onclick = e => { e.stopPropagation(); $("#up-file", B).click(); };
+    $("#up-drop", B).onclick = () => $("#up-file", B).click();
+    $("#up-file", B).onchange = e => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      pick(f);
+    };
+    const drop = $("#up-drop", B);
+    drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", e => {
+      e.preventDefault();
+      drop.classList.remove("over");
+      pick(e.dataTransfer.files && e.dataTransfer.files[0]);
+    });
+  };
+
+  /* ② 上传（带进度） */
+  const stepUpload = file => {
+    if (!/\.zip$/i.test(file.name)) { toast("请选择 zip 压缩包", "error"); return; }
+    B.innerHTML = `
+      <div class="up-progress">
+        <div class="up-progress-bar"><i id="up-bar"></i></div>
+        <div class="muted" id="up-pct" style="font-size:12px;margin-top:8px">正在上传 ${esc(file.name)}（${upSize(file.size)}）…</div>
+      </div>
+      <div id="up-err"></div>`;
+    setFoot();
+    uploadPackage(file, pct => {
+      const bar = $("#up-bar", B), txt = $("#up-pct", B);
+      if (bar) bar.style.width = pct + "%";
+      if (txt) txt.textContent = pct < 100 ? `正在上传 ${pct}%` : "上传完成，正在解压并校验…";
+    }).then(stepReview)
+      .catch(e => {
+        const bar = $("#up-bar", B);
+        if (bar) bar.style.width = "0";
+        errBox(e.message);
+        setFoot(btn("重新选择", "btn-ghost", stepSelect));
+      });
+  };
+
+  /* ③ 版本与升级说明 → 询问是否升级 */
+  const stepReview = d => {
+    const ok = d.newer;
+    B.innerHTML = `
+      <div class="up-ver">
+        <div class="up-ver-item"><div class="muted" style="font-size:12px">当前版本</div><div class="up-ver-num">v${esc(d.current_version)}</div></div>
+        <div class="up-ver-arrow">→</div>
+        <div class="up-ver-item"><div class="muted" style="font-size:12px">升级包版本</div><div class="up-ver-num ${ok ? "ok" : "err"}">v${esc(d.version)}</div></div>
+        <div class="up-ver-meta muted">
+          ${d.built_at ? `生成时间 ${esc(d.built_at)}<br>` : ""}${d.commit ? `提交 ${esc(d.commit)}<br>` : ""}
+          ${d.file_count} 个文件，${upSize(d.total_size)}<br>
+          文件校验：${d.verified ? '<span class="badge ok">与发布清单一致</span>' : '<span class="badge warn">没有文件清单，只做了基本检查</span>'}
+        </div>
+      </div>
+      <div class="up-notes">
+        <div class="up-notes-title">升级说明</div>
+        ${d.notes && d.notes.length ? `<ul>${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : '<div class="muted">这个发布包没有附带升级说明</div>'}
+      </div>
+      ${d.skipped && d.skipped.length ? `<div class="up-result warn">升级包里带着运行数据（${d.skipped.slice(0, 3).map(esc).join("、")}${d.skipped.length > 3 ? " 等" : ""}），已忽略，不会覆盖本机的数据与配置。</div>` : ""}
+      ${ok ? '<div class="up-result warn">确定要从当前版本升级到 v' + esc(d.version) + ' 吗？下一步会先自动备份当前数据。</div>'
+           : '<div class="up-result err">升级包的版本不高于当前版本，不能用它升级。</div>'}
+      <div id="up-err"></div>`;
+    if (!ok) { setFoot(btn("关闭", "btn-ghost", () => m.close())); return; }
+    setFoot(btn("取消", "btn-ghost", () => m.close()),
+            btn("是，继续（先备份）", "btn-primary", () => stepBackup(d)));
+  };
+
+  /* ④ 自动备份 → 最终确认 */
+  const stepBackup = async d => {
+    B.innerHTML = `<div class="up-line"><span class="up-spin"></span>正在备份当前数据…</div><div id="up-err"></div>`;
+    setFoot();
+    let r;
+    try { r = await api("/api/upgrade/prepare", { method: "POST", body: { id: d.id }, silent: true }); }
+    catch (e) {
+      B.innerHTML = `<div class="up-result err">备份没有完成：${esc(e.message)}</div>`;
+      setFoot(btn("取消", "btn-ghost", () => m.close()),
+              btn("重试备份", "btn-primary", () => stepBackup(d)));
+      return;
+    }
+    B.innerHTML = `
+      <div class="up-result ok">已自动备份：${esc(r.backup || "（当前使用 MySQL，数据不在本机，无需备份）")}
+        <div class="muted" style="font-size:12px;margin-top:4px">${esc(r.backup_note || "")}</div></div>
+      <div class="up-check">
+        <div><b>确认后自动执行：</b></div>
+        <ul>
+          <li>停止服务</li>
+          <li>替换程序文件（数据库、配置、备份、日志原样保留，不需要导出再导入）</li>
+          <li>按原来的地址和端口重新启动，整个过程大约 1 分钟</li>
+          <li>新版本启动失败时，自动换回当前文件并重新启动</li>
+        </ul>
+      </div>
+      <div class="up-result warn">升级期间请不要关闭或刷新这个页面。确定升级吗？</div>
+      <div id="up-err"></div>`;
+    setFoot(btn("取消", "btn-ghost", () => m.close()),
+            btn("确认升级到 v" + d.version, "btn-danger", () => runUpgrade({ path: "/api/upgrade/apply", body: { id: d.id }, id: d.id, noun: "升级" })));
+  };
+
+  /* ⑤ 执行：受理后盯着服务停下来、再回来，把结果展示出来 */
+  const stepResult = st => {
+    if (!st) {
+      B.innerHTML = `<div class="up-result err">等了 10 分钟服务还没有恢复。请到服务器上查看 <span class="mono">backend/logs/upgrade.log</span>；服务若没有在运行，双击 <span class="mono">start.bat</span> 启动。</div>`;
+      setFoot(btn("重新检测", "btn-primary", async () => {
+        if (await probeOnce()) { toast("服务已恢复", "success"); location.reload(); }
+        else toast("服务仍未恢复", "error");
+      }));
+      return;
+    }
+    const when = st.started_at ? `${esc(st.started_at)} ` : "";
+    const bk = st.backup ? `操作前的数据备份：${esc(st.backup)}` : "";
+    if (st.stage === "done") {
+      const back = !!st.rollback;
+      B.innerHTML = `
+        <div class="up-result ok">${back ? `已回退到 v${esc(st.to_version)}，服务已重新启动。` : `升级完成：v${esc(st.from_version)} → v${esc(st.to_version)}，新版本已启动。`}
+          <div class="muted" style="font-size:12px;margin-top:4px">替换了 ${st.installed || 0} 个文件；${bk}${!back && st.old_dir ? `；上一版本的程序文件保留在 <span class="mono">${esc(st.old_dir)}</span>` : ""}</div>
+        </div>
+        <div class="muted" style="font-size:12px">页面即将自动刷新…</div>`;
+      setFoot(btn("立即刷新", "btn-primary", () => location.reload()));
+      toast(back ? `已回退到 v${st.to_version}` : `升级完成，当前版本 v${st.to_version}`, "success");
+      setTimeout(() => location.reload(), 2500);
+      return;
+    }
+    if (st.stage === "rolled_back") {
+      B.innerHTML = `
+        <div class="up-result warn">${esc(st.message || "新版本没有启动成功，已恢复上一版本并重新启动。")}
+          <div class="muted" style="font-size:12px;margin-top:4px">${when}数据没有改动；${bk}</div>
+          ${st.error ? `<pre>${esc(st.error)}</pre>` : ""}</div>
+        <div class="muted" style="font-size:12px;line-height:1.7">常见原因：升级包有问题、依赖装不上、端口被占用。详细过程见服务器上的 backend/logs/upgrade.log，处理后可以重新上传。</div>`;
+      setFoot(btn("关闭", "btn-primary", () => { m.close(); refresh(); }));
+      return;
+    }
+    B.innerHTML = `
+      <div class="up-result err">${esc(st.message || (st.stage === "unknown" ? "服务已经恢复，但没能确认这次操作的结果。" : "操作没有完成。"))}
+        ${st.error ? `<pre>${esc(st.error)}</pre>` : ""}</div>
+      <div class="muted" style="font-size:12px;line-height:1.7">详细过程见服务器上的 backend/logs/upgrade.log。</div>`;
+    setFoot(btn("刷新页面", "btn-primary", () => location.reload()));
+  };
+
+  const runUpgrade = async req => {
+    let r;
+    try { r = await api(req.path, { method: "POST", body: req.body, silent: true }); }
+    catch (e) { errBox(`${req.noun}没有开始：${e.message}`); return; }
+    locked = true;
+    window.addEventListener("beforeunload", onUnload);
+    const t0 = Date.now();
+    let down = false;
+    const paint = () => {
+      B.innerHTML = `<div class="up-running"><span class="up-spin big"></span>
+        <div class="up-running-text">${down ? "服务已停止，正在替换文件并重新启动…" : "正在停止服务…"}
+          <div class="muted" style="font-size:12px;margin-top:6px">已等待 ${Math.round((Date.now() - t0) / 1000)} 秒。${req.noun}期间请不要关闭或刷新这个页面。</div></div></div>`;
+    };
+    setFoot();
+    paint();
+    const timer = setInterval(paint, 1000);
+    let st = null;
+    try { st = await waitUpgrade(r.id, () => { down = true; paint(); }); }
+    catch (e) { st = null; }
+    clearInterval(timer);
+    locked = false;
+    window.removeEventListener("beforeunload", onUnload);
+    stepResult(st);
+  };
+
+  if (opts.rollback) {
+    runUpgrade({ path: "/api/upgrade/rollback", noun: "回退" });
+    return;
+  }
+  stepSelect();
+}
+
 async function viewSettings() {
   const page = buildShell("settings");
   page.innerHTML = `
@@ -2973,6 +3259,10 @@ async function viewSettings() {
         <h3>系统信息</h3>
         <div id="sys-info" class="muted-box">加载中…</div>
       </div>
+    </div>
+    <div class="card" style="margin-top:18px">
+      <h3>版本升级</h3>
+      <div id="up-info" class="muted-box">加载中…</div>
     </div>
     <div class="card" style="margin-top:18px">
       <h3>备份与恢复</h3>
@@ -3106,7 +3396,7 @@ async function viewSettings() {
     $("#sch-collect-start").value = (sch.collect_on_start === false) ? "0" : "1";
     const rows = [
       ["系统名称", "Nebula IPAM"],
-      ["版本", "v1.15.1"],
+      ["版本", "v" + esc(st.version || "") + ' <span class="badge ok">运行中</span>'],   // 取服务端报告的版本号：在线升级后这里跟着变
       ["存储方案", st.fallback ? '<span class="badge warn">MySQL 回退中</span>' : (isMy ? '<span class="badge ok">MySQL</span>' : '<span class="badge ok">本地 SQLite</span>')],
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
@@ -3138,6 +3428,7 @@ async function viewSettings() {
       <td class="mono" style="font-size:12px">${esc(f.name)}</td>
       <td>${f.kind === "auto" ? '<span class="badge ok">自动</span>'
           : f.kind === "pre-restore" ? '<span class="badge warn">恢复前快照</span>'
+          : f.kind === "pre-upgrade" ? '<span class="badge info">升级前备份</span>'
           : '<span class="badge neu">手动</span>'}</td>
       <td class="num">${(f.size / 1024).toFixed(0)} KB</td>
       <td style="color:var(--muted);font-size:12px">${fmtDT(f.created_at)}</td>
@@ -3225,5 +3516,51 @@ async function viewSettings() {
     } catch (e) { /* toast 已弹 */ }
     btn.disabled = false; btn.textContent = "保存自动备份设置";
   };
+  /* —— 版本升级 —— */
+  const loadUpgrade = async () => {
+    const box = $("#up-info");
+    let d;
+    try { d = await api("/api/upgrade/info", { silent: true }); }
+    catch (e) { box.innerHTML = `<div class="muted-box">版本信息加载失败</div>`; return; }
+    if (!d.supported) {
+      box.innerHTML = `<div class="up-cur">当前版本 <b>v${esc(d.current_version)}</b></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">当前环境不支持在线升级：${esc(d.reason)}</div>`;
+      return;
+    }
+    const last = d.last;
+    let lastHtml = "";
+    if (d.in_progress && last) {
+      lastHtml = `<div class="up-last warn">有一个升级正在进行（${esc(last.message || last.stage)}），完成后这里会显示结果</div>`;
+    } else if (last && last.stage === "done") {
+      lastHtml = `<div class="up-last ok">${last.rollback
+        ? `${esc(last.started_at)} 回退到 v${esc(last.to_version)}，成功`
+        : `${esc(last.started_at)} 从 v${esc(last.from_version)} 升级到 v${esc(last.to_version)}，成功`}</div>`;
+    } else if (last && last.stage === "rolled_back") {
+      lastHtml = `<div class="up-last warn">${esc(last.started_at || "")} 升级到 v${esc(last.to_version)} 没有成功，已自动恢复 v${esc(last.from_version)}${last.error ? `（${esc(String(last.error).split("\n")[0])}）` : ""}</div>`;
+    } else if (last) {
+      lastHtml = `<div class="up-last err">${esc(last.started_at || "")} 的一次升级没有完成：${esc(last.message || "")}</div>`;
+    }
+    box.innerHTML = `
+      <div class="up-top">
+        <div>
+          <div class="up-cur">当前版本 <b>v${esc(d.current_version)}</b></div>
+          ${lastHtml}
+        </div>
+        <div class="up-btns">
+          ${d.rollback_to && !d.in_progress ? `<button class="btn btn-ghost" id="up-rollback">回退到 v${esc(d.rollback_to)}</button>` : ""}
+          <button class="btn btn-primary" id="up-btn"${d.in_progress ? " disabled" : ""}>⬆ 上传升级包…</button>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">升级包是用 release.bat 生成的版本目录压缩成的 zip。确认后自动备份当前数据、替换程序文件并重启服务（约 1 分钟），数据库与配置保持不变，不需要导出再导入。</div>`;
+    if ($("#up-btn")) $("#up-btn").onclick = () => openUpgradeModal(loadUpgrade, { maxUploadMb: d.max_upload_mb });
+    if ($("#up-rollback")) $("#up-rollback").onclick = async () => {
+      if (await confirmDialog(
+        `确定回退到 v${d.rollback_to}？程序会换回上一次升级之前的文件并重新启动服务（约 1 分钟），回退前会自动备份当前数据。如果新版本已经改动了数据库结构，回退后数据可能显示异常，届时请在「备份与恢复」里用升级前的备份恢复。`,
+        { title: "回退上一版本", okText: "确认回退" })) {
+        openUpgradeModal(loadUpgrade, { rollback: true });
+      }
+    };
+  };
+  loadUpgrade();
   loadBackup();
 }

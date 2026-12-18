@@ -4,7 +4,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from ..db import get_session_factory
 from ..deps import get_current_user
@@ -22,7 +22,7 @@ VENDORS = [
 
 
 @router.get("/status")
-def setup_status():
+def setup_status(request: Request):
     cfg = load_config()
     storage = cfg.get("storage") or {"type": "sqlite"}
     public = {"type": storage.get("type", "sqlite")}
@@ -44,7 +44,9 @@ def setup_status():
             admin_exists = False
     from ..db import current_storage, is_fallback, last_error
     sched = cfg.get("scheduler") or {}
+    # version 给在线升级的执行器核对「新版本是否真的起来了」，页面上的版本号也取自这里
     return {
+        "version": request.app.version,
         "storage": public,
         "storage_chosen": bool(cfg.get("storage_chosen")),
         "running_storage": current_storage(),

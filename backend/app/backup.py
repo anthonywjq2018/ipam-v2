@@ -306,6 +306,7 @@ def list_backups(_=Depends(require_db), me=Depends(require_user)):
         for p in sorted(BACKUP_DIR.glob("*.zip"), key=lambda x: x.name, reverse=True):
             st = p.stat()
             kind = ("pre-restore" if p.name.startswith("pre-restore-")
+                    else "pre-upgrade" if p.name.startswith("pre-upgrade-")
                     else "auto" if p.name.startswith("auto-") else "manual")
             items.append({"name": p.name, "kind": kind,
                           "size": st.st_size,

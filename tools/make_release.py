@@ -7,13 +7,15 @@
     python tools/make_release.py --out DIR  指定输出根目录（默认项目同级的 版本/）
     双击根目录 release.bat 等同第一条。
 
-发布副本 = 项目文件 + wheels/ 离线依赖包 + 版本信息.txt，不含
+发布副本 = 项目文件 + wheels/ 离线依赖包 + 版本信息.txt + release.json（机器可读的
+版本号、升级说明与每个文件的 SHA-256，「版本升级」上传升级包时据此读取和校验），不含
 .git、backend/data（数据库）、backend/config.json（密钥）、backend/backups、
 __pycache__、日志与临时文件——目标机首次启动会自动生成全新的数据与密钥。
 复制完成后自检：必需文件齐全、未混入运行数据、未混入本机密钥；不通过则不保留输出。
 """
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -25,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = "版本信息.txt"
+RELEASE_JSON = "release.json"
 MARK = "本目录由 tools/make_release.py 生成"
 
 # 运行数据与密钥（相对项目根目录），绝不外带
@@ -61,6 +64,39 @@ def detect_version() -> str:
     if m2 and m2.group(1) != ver:
         print("[警告] 关于弹窗版本 v%s 与页面资源版本 v%s 不一致" % (m2.group(1), ver))
     return ver
+
+
+def release_notes(readme, ver):
+    """从 README「更新记录」里取出这个版本的各条要点，写进发布清单给「版本升级」页面显示。
+    （backend/app/upgrade.py 里有同名函数，用于没有清单的旧式发布包，两处保持一致）"""
+    lines = str(readme or "").replace("\r\n", "\n").split("\n")
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == "## 更新记录")
+    except StopIteration:
+        return []
+    head = "- **v%s" % ver
+    i = next((k for k in range(start, len(lines)) if lines[k].startswith(head)), None)
+    if i is None:
+        return []
+    out = []
+    for line in lines[i + 1:]:
+        if line.startswith("- **v") or line.startswith("## "):
+            break
+        s = line.strip()
+        if s.startswith("- "):
+            out.append(s[2:])
+        elif s and out:
+            out[-1] = out[-1].rstrip() + s       # 中文续行直接拼接
+    clean = lambda s: re.sub(r"`([^`]*)`", r"\1", s.replace("**", "")).strip()
+    return [clean(s) for s in out if clean(s)]
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def git_info():
@@ -169,6 +205,10 @@ def manifest_text(ver, count, total, git) -> str:
         "  2. 把整个文件夹拷贝过去，双击 start.bat；首次运行自动离线安装依赖，无需联网",
         "  3. 浏览器访问 http://<目标机IP>:8765，初始账号 admin / Admin@123，首次登录强制修改密码",
         "",
+        "升级已经在运行的旧版本（v1.15.2 及以上）：",
+        "  把整个文件夹压缩成一个 zip，在旧版本的「系统设置 → 版本升级」里上传，按提示确认即可；",
+        "  数据库、配置与备份原样保留，不需要导出再导入（版本号、升级说明和文件校验值见 release.json）。",
+        "",
         "本副本是全新环境：不含数据库与密钥（backend/data、backend/config.json 均未打包），",
         "所有登记信息从零开始。日常操作说明见 docs/操作手册.docx。",
         "",
@@ -208,9 +248,28 @@ def main():
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(ROOT / rel), str(dst))
+    git = git_info()
     with open(str(target / MANIFEST), "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(manifest_text(ver, len(files) + 1,
-                              sum((target / rel).stat().st_size for rel in files), git_info()))
+        f.write(manifest_text(ver, len(files) + 2,
+                              sum((target / rel).stat().st_size for rel in files), git))
+
+    # 机器可读的发布清单：在线升级时读版本号、升级说明，并逐个文件核对 SHA-256
+    try:
+        readme = (target / "README.md").read_text(encoding="utf-8")
+    except Exception:
+        readme = ""
+    release = {
+        "app": "nebula-ipam", "format": 1, "version": ver,
+        "built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "commit": git[0] if git else "",
+        "notes": release_notes(readme, ver),
+        "files": [{"path": rel.as_posix(), "size": (target / rel).stat().st_size,
+                   "sha256": sha256_of(target / rel)} for rel in files],
+    }
+    (target / RELEASE_JSON).write_text(
+        json.dumps(release, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not release["notes"]:
+        print("[警告] README「更新记录」里没有 v%s 的条目，升级包将不附带升级说明" % ver)
 
     problems = verify(target) + leaked_secrets(target, files)
     if problems:
@@ -221,16 +280,15 @@ def main():
         sys.exit(1)
 
     total = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
-    git = git_info()
     print("发布副本已生成：%s" % target)
     print("  版本：v%s%s" % (ver, "（git %s，%s）" % (
         git[0], "含未提交的改动" if git[1] else "工作区干净") if git else ""))
-    print("  文件：%d 个，共 %s" % (len(files) + 1, human(total)))
+    print("  文件：%d 个，共 %s（含 %s、%s）" % (len(files) + 2, human(total), MANIFEST, RELEASE_JSON))
     if skipped:
         print("  已排除：" + "、".join("%s×%d" % (k, v) if v > 1 else k
                                      for k, v in skipped.items()))
     print("  自检：必需文件齐全 / 不含运行数据 / 未混入本机密钥")
-    print("把该目录打包拷到目标机，双击 start.bat 即可。")
+    print("把该目录打包拷到目标机，双击 start.bat 即可；升级旧版本则把整个目录压成 zip 上传。")
 
 
 if __name__ == "__main__":
