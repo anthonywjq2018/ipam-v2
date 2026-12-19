@@ -66,13 +66,52 @@ def read_json(path, default=None):
         return default
 
 
+def replace_file(src, dst):
+    """用临时文件换掉目标文件。IPAM 页面在升级期间每秒读一次状态和升级记录，Windows 下文件
+    正被读着的时候 os.replace 会报拒绝访问——读的一方只占一瞬，稍等重试就行。"""
+    for i in range(60):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == 59:
+                raise
+            time.sleep(0.05 if i < 20 else 0.2)        # 先密后疏，总共约 10 秒
+
+
 def write_state(path, **fields):
     state = read_json(path, {}) or {}
     state.update(fields)
-    tmp = str(path) + ".tmp"
+    tmp = "%s.%d.tmp" % (path, os.getpid())       # 临时文件名带进程号：IPAM 那边也可能同时写
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
+
+
+FINAL = ("done", "rolled_back", "failed")
+# 升级包根目录的说明文件：只用来读版本和校验，不是程序文件
+META_FILES = {"release.json", "版本信息.txt", "upgrade.json"}
+
+
+def update_history(path, upgrade_id, **fields):
+    """把升级记录里对应这一条改成最终结果（值为 None 的字段不动）。
+    记录是 IPAM 在用户确认升级时写的；执行到这儿是成功、回退还是失败，只有执行器知道。"""
+    try:
+        items = read_json(path)
+        if not isinstance(items, list):
+            return
+        hit = False
+        for item in items:
+            if isinstance(item, dict) and item.get("id") == upgrade_id:
+                item.update({k: v for k, v in fields.items() if v is not None})
+                hit = True
+        if hit:
+            tmp = "%s.%d.tmp" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False, indent=2)
+            replace_file(tmp, path)
+    except Exception:
+        pass
 
 
 def tail(path, lines=12):
@@ -210,7 +249,7 @@ def install_files(src, dst_root, files, old_dir, log):
     rel = ""
     try:
         for rel in files:
-            if _is_preserved(rel):
+            if _is_preserved(rel) or rel in META_FILES:
                 continue
             src_path = Path(src) / rel
             dst = Path(dst_root) / rel
@@ -443,6 +482,32 @@ def health(plan, expect_version, timeout, proc=None):
     return False, last or "等待超时"
 
 
+def status_info(plan):
+    """读一次 /api/setup/status，取升级后要提示的几项。读不到返回空字典（不影响升级结果）。"""
+    host = str(plan["host"])
+    check_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    url = "http://%s:%s/api/setup/status" % (check_host, plan["port"])
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # 不走系统代理
+    try:
+        with opener.open(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}),
+                         timeout=6) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def db_warnings(status):
+    """服务起来了但数据库不对，比起不来更容易被忽略：单独提示。"""
+    out = []
+    if not status:
+        return out
+    if not status.get("database_ready"):
+        out.append("新版本已启动，但数据库没有连上：%s" % (status.get("database_error") or "未知原因"))
+    if status.get("fallback"):
+        out.append("配置的是 MySQL，但新版本启动后回退成了 SQLite 运行，请检查 MySQL 连接")
+    return out
+
+
 # ---------------------------------------------------------------- 主流程
 def run(plan, log, state):
     install = Path(plan["install_dir"])
@@ -479,6 +544,9 @@ def run(plan, log, state):
         else:
             log("旧版本重新启动后没有通过检查：%s" % info)
         return
+    meta = [f for f in files if f in META_FILES]
+    if meta:
+        log("说明文件不安装（%s）" % "、".join(meta))
     log("已替换 %d 个文件" % len(installed))
     # 本次升级新增的文件记下来：手动回退时要把它们删掉，才等于真正回到上一版本
     added = [r for r in installed if not (old_dir / r).exists()]
@@ -496,9 +564,13 @@ def run(plan, log, state):
     proc = start_app(plan, log)
     ok, info = health(plan, to_ver, start_timeout, proc)
     if ok:
-        log("新版本 v%s 已启动并通过检查" % to_ver)
+        status = status_info(plan)
+        warn = db_warnings(status)
+        log("新版本 v%s 已启动并通过检查%s" % (to_ver, ("；" + "；".join(warn)) if warn else ""))
         state(stage="done", message="升级完成", finished_at=_now(),
-              installed=len(installed), added=added)
+              installed=len(installed), added=added, warnings=warn,
+              db={k: status.get(k) for k in ("database_ready", "database_error",
+                                             "running_storage", "fallback", "version")})
         return
 
     # 4. 新版本起不来：换回旧文件，重新启动旧版本
@@ -521,7 +593,7 @@ def run(plan, log, state):
               message="升级失败，且服务未能重新启动，请查看日志")
 
 
-def last_resort(plan, log):
+def last_resort(plan, log, state):
     """执行器自身出错时的兜底：把能恢复的都恢复，再设法把服务拉起来。"""
     install = Path(plan["install_dir"])
     old_dir = Path(plan["old_dir"])
@@ -533,8 +605,8 @@ def last_resort(plan, log):
     start_app(plan, log)
     ok, info = health(plan, plan["from_version"], int(plan.get("start_timeout") or 150))
     if ok:
-        write_state(plan["state_file"], stage="rolled_back", finished_at=_now(),
-                    message="升级执行出错，已恢复上一版本并重新启动")
+        state(stage="rolled_back", finished_at=_now(),
+              message="升级执行出错，已恢复上一版本并重新启动")
     else:
         log("兜底启动后没有通过检查：%s" % info)
 
@@ -548,7 +620,16 @@ def main(argv):
         print("plan.json 无法读取")
         return 2
     log = Log(plan["log"])
-    state = lambda **f: write_state(plan["state_file"], id=plan["id"], **f)
+
+    def state(**f):
+        write_state(plan["state_file"], id=plan["id"], **f)
+        # 到了最终阶段，把升级记录（history.json）里这一条也改成结果
+        if f.get("stage") in FINAL and plan.get("history_file"):
+            update_history(plan["history_file"], plan["id"], stage=f["stage"],
+                           finished_at=f.get("finished_at") or _now(), message=f.get("message"),
+                           error=f.get("error"), installed=f.get("installed"),
+                           added=f.get("added"), warnings=f.get("warnings"))
+
     log("=" * 70)
     log("开始升级：v%s → v%s（安装目录 %s）" % (
         plan["from_version"], plan["to_version"], plan["install_dir"]))
@@ -564,7 +645,7 @@ def main(argv):
         state(stage="failed", error=str(e), finished_at=_now(),
               message="升级执行出错：%s" % e)
         try:
-            last_resort(plan, log)
+            last_resort(plan, log, state)
         except Exception:
             log("兜底恢复也出错：\n" + traceback.format_exc())
         # 再兜一层：不管上面怎样，端口上没有人监听就再拉一次，不能让服务就这么停着

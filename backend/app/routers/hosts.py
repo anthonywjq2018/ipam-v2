@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import get_db, get_session_factory
-from ..deps import require_db, require_user
+from ..deps import require_admin, require_db, require_operator, require_user
 from ..errors import ApiError
 from ..models import MonHost
 from ..settings import load_config, save_config
@@ -119,7 +119,7 @@ def host_template(_=Depends(require_db), me=Depends(require_user)):
 
 @router.post("/import")
 async def import_hosts(file: UploadFile, db: Session = Depends(get_db),
-                       _=Depends(require_db), me=Depends(require_user)):
+                       _=Depends(require_db), me=Depends(require_operator)):
     """CSV 批量导入:列顺序 IP,端口,名称(首行表头可省略;名称可空)。
     相同 IP+端口视为更新(刷新名称);IP 合法且端口 1-65535 才收。"""
     raw = await file.read()
@@ -176,7 +176,7 @@ async def import_hosts(file: UploadFile, db: Session = Depends(get_db),
 
 @router.post("/check")
 def check_now(ids: str = "", db: Session = Depends(get_db),
-              _=Depends(require_db), me=Depends(require_user)):
+              _=Depends(require_db), me=Depends(require_operator)):
     """立即检测:全部启用主机,或 ids=1,2,3 指定。"""
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()] if ids else None
     r = check_mon_hosts(db, id_list)
@@ -192,7 +192,7 @@ class HostBody(BaseModel):
 
 @router.post("")
 def add_host(body: HostBody, db: Session = Depends(get_db),
-             _=Depends(require_db), me=Depends(require_user)):
+             _=Depends(require_db), me=Depends(require_operator)):
     try:
         ipaddress.IPv4Address(body.ip.strip())
     except ValueError:
@@ -209,7 +209,7 @@ def add_host(body: HostBody, db: Session = Depends(get_db),
 
 @router.put("/{hid}")
 def update_host(hid: int, body: HostBody, db: Session = Depends(get_db),
-                _=Depends(require_db), me=Depends(require_user)):
+                _=Depends(require_db), me=Depends(require_operator)):
     h = db.get(MonHost, hid)
     if h is None:
         raise ApiError(404, "NOT_FOUND", "主机不存在")
@@ -228,7 +228,7 @@ def update_host(hid: int, body: HostBody, db: Session = Depends(get_db),
 
 @router.delete("/{hid}")
 def delete_host(hid: int, db: Session = Depends(get_db), _=Depends(require_db),
-                me=Depends(require_user)):
+                me=Depends(require_operator)):
     h = db.get(MonHost, hid)
     if h is None:
         raise ApiError(404, "NOT_FOUND", "主机不存在")
@@ -239,7 +239,7 @@ def delete_host(hid: int, db: Session = Depends(get_db), _=Depends(require_db),
 
 @router.post("/clear")
 def clear_hosts(db: Session = Depends(get_db), _=Depends(require_db),
-                me=Depends(require_user)):
+                me=Depends(require_operator)):
     n = db.query(MonHost).delete()
     db.commit()
     return {"ok": True, "removed": n}
@@ -261,7 +261,7 @@ class HostCheckConfigBody(BaseModel):
 
 @router.post("/config")
 def set_host_config(body: HostCheckConfigBody, _=Depends(require_db),
-                    me=Depends(require_user)):
+                    me=Depends(require_admin)):
     cfg = load_config()
     cfg["hosts_check"] = {**(cfg.get("hosts_check") or {}),
                           "enabled": body.enabled,

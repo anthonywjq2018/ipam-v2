@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..deps import require_db, require_user
+from .. import audit
+from ..deps import require_admin, require_db, require_user
 from ..errors import ApiError
 from ..models import IpField
 
@@ -42,19 +43,20 @@ class FieldBody(BaseModel):
 
 @router.post("")
 def create_field(body: FieldBody, db: Session = Depends(get_db),
-                 _=Depends(require_db), me=Depends(require_user)):
+                 _=Depends(require_db), me=Depends(require_admin)):
     f = IpField(key="", label=body.label.strip(), enabled=True,
                 sort=(db.query(IpField).count() or 0))
     db.add(f)
     db.flush()
     f.key = "f{}".format(f.id)  # key 依赖自增 id,插入后回填
     db.commit()
+    audit.log("field.create", user=me, target=f.label)
     return {"ok": True, "id": f.id}
 
 
 @router.put("/{fid}")
 def update_field(fid: int, body: FieldBody, db: Session = Depends(get_db),
-                 _=Depends(require_db), me=Depends(require_user)):
+                 _=Depends(require_db), me=Depends(require_admin)):
     f = db.get(IpField, fid)
     if f is None:
         raise ApiError(404, "NOT_FOUND", "字段不存在")
@@ -62,15 +64,17 @@ def update_field(fid: int, body: FieldBody, db: Session = Depends(get_db),
     if body.enabled is not None:
         f.enabled = bool(body.enabled)
     db.commit()
+    audit.log("field.update", user=me, target=f.label)
     return {"ok": True}
 
 
 @router.delete("/{fid}")
 def delete_field(fid: int, db: Session = Depends(get_db),
-                 _=Depends(require_db), me=Depends(require_user)):
+                 _=Depends(require_db), me=Depends(require_admin)):
     f = db.get(IpField, fid)
     if f is None:
         raise ApiError(404, "NOT_FOUND", "字段不存在")
     db.delete(f)
     db.commit()
+    audit.log("field.delete", user=me, target=f.label)
     return {"ok": True}

@@ -30,13 +30,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from . import db as dbmod
+from . import audit
 from .db import get_db
-from .deps import require_db, require_user
+from .deps import require_admin, require_db, require_user
 from .errors import ApiError
 from .settings import load_config, save_config
 from .models import ArpEntry, Subnet, Switch
 
-router = APIRouter(prefix="/api/backup", tags=["backup"])
+router = APIRouter(prefix="/api/backup", tags=["backup"],
+                   dependencies=[Depends(require_admin)])
 
 APP_DIR = Path(__file__).resolve().parent.parent  # backend/
 BACKUP_DIR = APP_DIR / "backups"
@@ -219,6 +221,7 @@ def restore_backup_bytes(data: bytes) -> dict:
                     pass
             dbmod.reinit_sqlite_engine()      # 在新文件上重建连接池
             dbmod.create_tables()             # 旧版本备份里没有的表在这里补齐
+            dbmod.post_create()               # 版本化迁移 + 默认字段
     except Exception:
         dbmod.reinit_sqlite_engine()          # 没换成也要让服务恢复可用
         if pre:
@@ -308,8 +311,27 @@ def list_backups(_=Depends(require_db), me=Depends(require_user)):
             kind = ("pre-restore" if p.name.startswith("pre-restore-")
                     else "pre-upgrade" if p.name.startswith("pre-upgrade-")
                     else "auto" if p.name.startswith("auto-") else "manual")
+            database_kind, database_format, mysql_sql, restorable = None, None, False, True
+            if kind == "pre-upgrade":
+                try:
+                    with zipfile.ZipFile(str(p)) as z:
+                        manifest = json.loads(
+                            z.read("manifest.json").decode("utf-8"))
+                        names = set(z.namelist())
+                    database_kind = (manifest.get("database_kind")
+                                     or manifest.get("storage"))
+                    database_format = manifest.get("database_format")
+                    mysql_sql = "mysql-dump.sql" in names
+                    restorable = (database_kind == "sqlite" and
+                                  names == _ZIP_ENTRIES)
+                except Exception:
+                    restorable = False
             items.append({"name": p.name, "kind": kind,
                           "size": st.st_size,
+                          "database_kind": database_kind,
+                          "database_format": database_format,
+                          "mysql_sql": mysql_sql,
+                          "restorable": restorable,
                           "created_at": datetime.fromtimestamp(st.st_mtime)
                           .strftime("%Y-%m-%d %H:%M:%S")})
     return {"items": items, "dir": str(BACKUP_DIR)}
@@ -343,6 +365,9 @@ async def restore_backup(file: UploadFile, db: Session = Depends(get_db),
     # 数据库文件；Windows 下文件被占用就无法替换，必须先关掉再恢复
     db.close()
     result = restore_backup_bytes(data)
+    audit.log("backup.restore", user=me,
+              target=(file.filename or ""),
+              detail={"pre_restore": result.get("pre_restore")})
     msg = "恢复完成"
     if result.get("pre_restore"):
         msg += "(原状态已保存为 {})".format(result["pre_restore"])
@@ -377,6 +402,8 @@ def set_backup_config(body: BackupConfigBody, _=Depends(require_db),
     if not body.enabled:
         cfg["backup"]["last_run"] = 0
     save_config(cfg)
+    audit.log("backup.config", user=me, detail={"enabled": body.enabled,
+              "interval_hours": body.interval_hours, "keep": body.keep})
     return {"ok": True, "backup": cfg["backup"],
             "message": "自动备份已{}".format("启用" if body.enabled else "停用")}
 
@@ -399,4 +426,5 @@ def delete_backup(name: str, _=Depends(require_db), me=Depends(require_user)):
     if not p.exists():
         raise ApiError(404, "NOT_FOUND", "备份文件不存在")
     p.unlink()
+    audit.log("backup.delete", user=me, target=name)
     return {"ok": True}

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Nebula IPAM · FastAPI 主入口。"""
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from .db import startup_from_config
 from .errors import ApiError
 from . import backup as backup_mod
 from .routers import auth as auth_router
+from .routers import audit as audit_router
 from .routers import dashboard as dashboard_router
 from .routers import fields as fields_router
 from .routers import governance as governance_router
@@ -26,7 +28,12 @@ from .routers import switches as switches_router
 from .routers import timeline as timeline_router
 from .routers import topology as topology_router
 from .routers import upgrade as upgrade_router
+from .routers import users as users_router
 from .settings import ensure_keys
+from .version import APP_VERSION
+from . import audit
+from . import maintenance
+from . import upgrade as upgrade_mod
 from . import scheduler
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
@@ -36,6 +43,11 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
 async def lifespan(_app: FastAPI):
     ensure_keys()               # 生成 JWT / 加密密钥
     startup_from_config()       # 若已完成初始化则自动连接 MySQL
+    upgrade_mod.audit_outcome()   # 上次升级/回退的结果补记进操作审计
+    # 执行器要等本进程应答之后才写升级的最终结果，上面这一下往往还读不到：稍后再补记一次
+    _audit_later = threading.Timer(20, upgrade_mod.audit_outcome)
+    _audit_later.daemon = True    # 不拖住进程退出
+    _audit_later.start()
     scheduler.start()           # 定时采集调度线程（配置停用时空转）
     scheduler.run_startup_round()  # 启动采集：立即执行一轮（collect_on_start 控制）
     backup_mod.start()          # 自动备份线程（配置停用时空转）
@@ -48,8 +60,30 @@ async def lifespan(_app: FastAPI):
     hosts_router.stop()
 
 
-app = FastAPI(title="Nebula IPAM", version="1.15.2", lifespan=lifespan,
+app = FastAPI(title="Nebula IPAM", version=APP_VERSION, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def maintenance_write_guard(request: Request, call_next):
+    """两件事：① 记下这一请求的来源地址，操作审计写日志时取用；② 升级期间冻结写接口
+    （登录和只读查询保留）。"""
+    audit.set_request_ip(request.client.host if request.client else "")
+    if (maintenance.is_active() and
+            request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}):
+        path = request.url.path.rstrip("/") or "/"
+        # 登录本身只读，允许用户在维护期间继续查看状态；升级申请请求已经
+        # 在 begin() 之前进入，不会被这里拦住。
+        if path not in {"/api/auth/login", "/api/auth/sso"}:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "MAINTENANCE",
+                    "detail": "系统正在升级/维护，暂时禁止写入，请稍后刷新重试",
+                },
+                headers={"Retry-After": "5"},
+            )
+    return await call_next(request)
 
 
 @app.exception_handler(ApiError)
@@ -91,8 +125,11 @@ async def fallback_error_handler(_req: Request, exc: Exception):
 
 
 app.include_router(setup_router.router)
+app.include_router(upgrade_router.router)
 app.include_router(backup_mod.router)
 app.include_router(auth_router.router)
+app.include_router(audit_router.router)
+app.include_router(users_router.router)
 app.include_router(switches_router.router)
 app.include_router(subnets_router.router)
 app.include_router(dashboard_router.router)

@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from .. import db as dbmod
 from ..db import get_db
-from ..deps import require_db, require_user
+from ..deps import require_admin, require_db, require_operator, require_user
 from ..errors import ApiError
 from ..models import (ArpEntry, ArpEvent, CollectLog, InspectReport,
                       IpRecord, MacIpChange, PortEvent, Subnet, Switch)
@@ -184,7 +184,7 @@ def generate_report(db: Session, days: int, source: str) -> InspectReport:
 # ---------------------------------------------------------------- 接口
 @router.post("/generate")
 def generate(days: int = 7, db: Session = Depends(get_db),
-             _=Depends(require_db), me=Depends(require_user)):
+             _=Depends(require_db), me=Depends(require_operator)):
     rep = generate_report(db, days, "manual")
     return {"ok": True, "id": rep.id, "title": rep.title,
             "summary": json.loads(rep.content)["summary"]}
@@ -223,7 +223,7 @@ class ReportConfigBody(BaseModel):
 
 @router.post("/config")
 def set_report_config(body: ReportConfigBody, _=Depends(require_db),
-                      me=Depends(require_user)):
+                      me=Depends(require_admin)):
     cfg = load_config()
     cfg["report"] = {**(cfg.get("report") or {}),
                      "enabled": body.enabled,
@@ -249,7 +249,7 @@ def get_report(rid: int, db: Session = Depends(get_db), _=Depends(require_db),
 
 @router.delete("/{rid}")
 def delete_report(rid: int, db: Session = Depends(get_db), _=Depends(require_db),
-                  me=Depends(require_user)):
+                  me=Depends(require_operator)):
     rep = db.get(InspectReport, rid)
     if rep is None:
         raise ApiError(404, "NOT_FOUND", "报告不存在")

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..deps import require_db, require_user
+from ..deps import require_db, require_operator, require_user
 from ..errors import ApiError
 from ..models import (ArpEntry, ArpEvent, CollectLog, IpRecord, MacIpChange,
                       PortEvent, PortNote, Subnet, Switch)
@@ -287,7 +287,7 @@ def mac_changes(show_all: bool = False, db: Session = Depends(get_db),
 
 @router.post("/mac-changes/{cid}/confirm")
 def confirm_mac_change(cid: int, db: Session = Depends(get_db),
-                       _=Depends(require_db), me=Depends(require_user)):
+                       _=Depends(require_db), me=Depends(require_operator)):
     """手动确认一条改 IP 提醒：确认后不再在仪表盘提示（记录保留备查）。"""
     row = db.get(MacIpChange, cid)
     if row is None:

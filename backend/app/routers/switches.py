@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from .. import collector
 from ..db import get_db
-from ..deps import require_db, require_user
+from .. import audit
+from ..deps import require_db, require_operator, require_user
 from ..errors import ApiError
 from ..models import ArpEntry, CollectLog, Subnet, Switch
 from ..oui import vendor_code_from_desc, vendor_code_from_mac, vendor_of
@@ -176,7 +177,7 @@ def list_switches(db: Session = Depends(get_db), _=Depends(require_db),
 
 @router.post("")
 def create_switch(body: SwitchCreate, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                  _=Depends(require_db), me=Depends(require_operator)):
     _validate_vendor(body.vendor)
     if db.query(Switch).filter(Switch.name == body.name).count():
         raise ApiError(400, "DUP_NAME", "交换机名称已存在")
@@ -188,12 +189,13 @@ def create_switch(body: SwitchCreate, db: Session = Depends(get_db),
     )
     db.add(sw)
     db.commit()
+    audit.log("switch.create", user=me, target=sw.name)
     return {"ok": True, "id": sw.id}
 
 
 @router.put("/{sid}")
 def update_switch(sid: int, body: SwitchUpdate, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                  _=Depends(require_db), me=Depends(require_operator)):
     _validate_vendor(body.vendor)
     sw = _get_switch(db, sid)
     dup = db.query(Switch).filter(Switch.name == body.name, Switch.id != sid).count()
@@ -205,20 +207,22 @@ def update_switch(sid: int, body: SwitchUpdate, db: Session = Depends(get_db),
     if body.password:
         sw.password_enc = encrypt_secret(body.password)
     db.commit()
+    audit.log("switch.update", user=me, target=sw.name)
     return {"ok": True}
 
 
 @router.delete("/{sid}")
 def delete_switch(sid: int, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                  _=Depends(require_db), me=Depends(require_operator)):
     sw = _get_switch(db, sid)
     db.delete(sw)
     db.commit()
+    audit.log("switch.delete", user=me, target=sw.name)
     return {"ok": True}
 
 
 @router.post("/test")
-def test_ssh(body: SshTestBody, _=Depends(require_db), me=Depends(require_user)):
+def test_ssh(body: SshTestBody, _=Depends(require_db), me=Depends(require_operator)):
     _validate_vendor(body.vendor)
     try:
         banner = collector.test_ssh(body.vendor, body.ip.strip(), body.port,
@@ -229,9 +233,11 @@ def test_ssh(body: SshTestBody, _=Depends(require_db), me=Depends(require_user))
 
 
 @router.post("/{sid}/collect")
-def collect_switch(sid: int, _=Depends(require_db), me=Depends(require_user)):
+def collect_switch(sid: int, _=Depends(require_db), me=Depends(require_operator)):
     """立即采集该交换机 ARP 表（覆盖式升级：消失的地址保留并标记离线）。"""
-    return collect_switch_now(sid, source="手动")
+    result = collect_switch_now(sid, source="手动")
+    audit.log("switch.collect", user=me, target=str(sid))
+    return result
 
 
 def _apply_arp_upsert(db: Session, sw: Switch, entries: List[dict],
@@ -540,7 +546,7 @@ class PortNoteBody(BaseModel):
 
 @router.put("/{sid}/ports/note")
 def set_port_note(sid: int, body: PortNoteBody, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                  _=Depends(require_db), me=Depends(require_operator)):
     """设置 / 清空端口用途备注(备注独立存放,采集覆盖端口表不影响)。"""
     from ..models import PortNote
 

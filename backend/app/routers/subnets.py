@@ -12,7 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..deps import require_db, require_user
+from .. import audit
+from ..deps import require_db, require_operator, require_user
 from ..errors import ApiError
 from ..models import ArpEntry, ArpEvent, IpField, IpRecord, Subnet, Switch
 from ..oui import vendor_of
@@ -37,6 +38,14 @@ class IpUpdateBody(BaseModel):
     hostname: Optional[str] = Field(None, max_length=128)
     description: Optional[str] = Field(None, max_length=255)
     fields: Optional[dict] = Field(None, description="扩展字段值 {key: value}")
+
+
+class BulkIpBody(BaseModel):
+    action: str = Field(..., description="register / reserve / free")
+    ips: list[str] = Field(..., min_length=1, max_length=500)
+    hostname: Optional[str] = Field(None, max_length=128)
+    description: Optional[str] = Field(None, max_length=255)
+    fields: Optional[dict] = None
 
 
 def _norm_net(cidr: str) -> ipaddress.IPv4Network:
@@ -240,7 +249,7 @@ def _clean_gateway(raw: Optional[str], net: ipaddress.IPv4Network) -> Optional[s
 
 @router.post("")
 def create_subnet(body: SubnetBody, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                   _=Depends(require_db), me=Depends(require_operator)):
     net = _norm_net(body.cidr)
     cidr = str(net)
     if db.query(Subnet).filter(Subnet.cidr == cidr).count():
@@ -250,12 +259,13 @@ def create_subnet(body: SubnetBody, db: Session = Depends(get_db),
                 description=body.description)
     db.add(sn)
     db.commit()
+    audit.log("subnet.create", user=me, target=cidr, detail={"name": sn.name})
     return {"ok": True, "id": sn.id}
 
 
 @router.put("/{sid}")
 def update_subnet(sid: int, body: SubnetBody, db: Session = Depends(get_db),
-                  _=Depends(require_db), me=Depends(require_user)):
+                   _=Depends(require_db), me=Depends(require_operator)):
     """编辑子网名称 / 网关 / 描述（网段本身不可修改）。"""
     sn = _get_subnet(db, sid)
     net = _norm_net(body.cidr)
@@ -265,6 +275,7 @@ def update_subnet(sid: int, body: SubnetBody, db: Session = Depends(get_db),
     sn.gateway = _clean_gateway(body.gateway, net)
     sn.description = body.description
     db.commit()
+    audit.log("subnet.update", user=me, target=sn.cidr, detail={"name": sn.name})
     return {"ok": True}
 
 
@@ -349,10 +360,83 @@ def subnet_grid(sid: int, db: Session = Depends(get_db),
     return _build_grid(db, _get_subnet(db, sid))
 
 
+@router.post("/{sid}/ips/bulk")
+def bulk_update_ips(sid: int, body: BulkIpBody,
+                    db: Session = Depends(get_db),
+                    _=Depends(require_db), me=Depends(require_operator)):
+    """批量登记 / 保留 / 释放地址；逐条返回结果，非法 IP 不影响其他行。"""
+    if body.action not in ("register", "reserve", "free"):
+        raise ApiError(400, "BAD_ACTION",
+                       "批量操作仅支持 register / reserve / free")
+    subnet = _get_subnet(db, sid)
+    net = ipaddress.ip_network(subnet.cidr)
+    seen, ips, failed = set(), [], []
+    for raw in body.ips:
+        try:
+            addr = ipaddress.IPv4Address(str(raw).strip())
+        except ValueError:
+            failed.append({"ip": str(raw), "reason": "IP 格式不正确"})
+            continue
+        if addr not in net:
+            failed.append({"ip": str(addr), "reason": "不在本子网内"})
+            continue
+        if addr in (net.network_address, net.broadcast_address):
+            failed.append({"ip": str(addr), "reason": "网络/广播地址不可登记"})
+            continue
+        s = str(addr)
+        if s not in seen:
+            seen.add(s)
+            ips.append(s)
+
+    records = {r.ip: r for r in
+               db.query(IpRecord).filter(IpRecord.subnet_id == sid,
+                                         IpRecord.ip.in_(ips)).all()}
+    ok = 0
+    for ip in ips:
+        rec = records.get(ip)
+        if body.action == "free":
+            if rec is not None:
+                db.delete(rec)
+                ok += 1
+            continue
+        if rec is None:
+            rec = IpRecord(subnet_id=sid, ip=ip,
+                           status="reserved" if body.action == "reserve"
+                           else "registered")
+            db.add(rec)
+            records[ip] = rec
+        else:
+            rec.status = ("reserved" if body.action == "reserve"
+                          else "registered")
+        if body.hostname is not None:
+            rec.hostname = body.hostname.strip() or None
+        if body.description is not None:
+            rec.description = body.description.strip() or None
+        if body.fields:
+            try:
+                extra = json.loads(rec.extra) if rec.extra else {}
+            except Exception:
+                extra = {}
+            for k, v in body.fields.items():
+                vv = str(v).strip() if v is not None else ""
+                if vv:
+                    extra[str(k)] = vv
+                else:
+                    extra.pop(str(k), None)
+            rec.extra = json.dumps(extra, ensure_ascii=False) if extra else None
+        ok += 1
+    db.commit()
+    audit.log("subnet.bulk_ips", user=me, target=str(sid),
+              detail={"action": body.action, "ok": ok,
+                      "count": len(ips), "failed": failed})
+    return {"ok": ok, "count": len(ips), "failed": failed,
+            "action": body.action, "subnet_id": sid}
+
+
 @router.patch("/{sid}/ips/{ip}")
 def update_ip(sid: int, ip: str, body: IpUpdateBody,
               db: Session = Depends(get_db), _=Depends(require_db),
-              me=Depends(require_user)):
+              me=Depends(require_operator)):
     subnet = _get_subnet(db, sid)
     net = ipaddress.ip_network(subnet.cidr)
     try:
@@ -396,7 +480,7 @@ def update_ip(sid: int, ip: str, body: IpUpdateBody,
 
 @router.delete("/{sid}/ips/{ip}")
 def clear_ip(sid: int, ip: str, db: Session = Depends(get_db), _=Depends(require_db),
-             me=Depends(require_user)):
+             me=Depends(require_operator)):
     """清除离线地址：删除该 IP 的离线 ARP 记录、登记信息与上下线历史，地址恢复为空闲。
 
     典型场景：使用人离职、设备撤走后地址长期显示离线（红色）。
@@ -471,16 +555,19 @@ def export_subnet(sid: int, db: Session = Depends(get_db),
 
 @router.delete("/{sid}")
 def delete_subnet(sid: int, db: Session = Depends(get_db), _=Depends(require_db),
-                  me=Depends(require_user)):
+                   me=Depends(require_operator)):
     sn = _get_subnet(db, sid)
     db.delete(sn)
     db.commit()
+    audit.log("subnet.delete", user=me, target=sn.cidr,
+              detail={"name": sn.name})
     return {"ok": True}
 
 
 @router.post("/import")
 async def import_records(file: UploadFile, db: Session = Depends(get_db),
-                         _=Depends(require_db), me=Depends(require_user)):
+                         _=Depends(require_db), me=Depends(require_operator),
+                         preview: bool = False):
     """CSV 批量导入 IP 登记信息。
 
     兼容本系统导出的 CSV(IP/状态/主机名/描述/字段列),非登记列自动忽略。
@@ -541,6 +628,7 @@ async def import_records(file: UploadFile, db: Session = Depends(get_db),
         return None
 
     ok_count, skipped, failed = 0, 0, []
+    preview_items = []
     for lineno, row in enumerate(rows[1:], start=2):
         if len(row) <= ip_col:
             failed.append({"line": lineno, "ip": "", "reason": "列数不足"})
@@ -570,6 +658,15 @@ async def import_records(file: UploadFile, db: Session = Depends(get_db),
 
         rec = db.query(IpRecord).filter(IpRecord.subnet_id == sid,
                                         IpRecord.ip == ip).first()
+        if preview:
+            preview_items.append({
+                "line": lineno, "ip": ip,
+                "action": "update" if rec else "create",
+                "status": status,
+                "subnet_id": sid,
+            })
+            ok_count += 1
+            continue
         if rec is None:
             rec = IpRecord(subnet_id=sid, ip=ip, status=status)
             db.add(rec)
@@ -589,6 +686,15 @@ async def import_records(file: UploadFile, db: Session = Depends(get_db),
         rec.extra = json.dumps(extra, ensure_ascii=False) if extra else None
         ok_count += 1
 
+    if preview:
+        return {"preview": True, "ok": ok_count, "skipped": skipped,
+                "failed": failed, "items": preview_items,
+                "create": sum(1 for x in preview_items if x["action"] == "create"),
+                "update": sum(1 for x in preview_items if x["action"] == "update"),
+                "fields": [{"key": f.key, "label": f.label} for f in fdefs]}
     db.commit()
+    audit.log("subnet.import_csv", user=me,
+              detail={"ok": ok_count, "skipped": skipped,
+                      "failed": len(failed)})
     return {"ok": ok_count, "skipped": skipped, "failed": failed,
             "fields": [{"key": f.key, "label": f.label} for f in fdefs]}

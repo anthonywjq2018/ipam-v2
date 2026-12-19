@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db import get_db
+from .. import audit
 from ..deps import get_current_user, require_db
 from ..errors import ApiError
 from ..models import User
@@ -51,10 +52,12 @@ def login(body: LoginBody, db: Session = Depends(get_db),
             st["n"] = 0
         raise ApiError(401, "BAD_CREDENTIALS", "用户名或密码错误")
     st["n"] = 0  # 登录成功清零
+    audit.log("login", user=user, target=user.username)
     return {
         "token": create_token(user),
         "username": user.username,
         "display_name": user.display_name,
+        "role": user.role or "admin",
         "must_change_password": bool(user.must_change_password),
         "storage_chosen": bool(load_config().get("storage_chosen")),
     }
@@ -66,6 +69,7 @@ def me(user: User = Depends(get_current_user)):
         "id": user.id,
         "username": user.username,
         "display_name": user.display_name,
+        "role": user.role or "admin",
         "must_change_password": bool(user.must_change_password),
         "storage_chosen": bool(load_config().get("storage_chosen")),
     }
@@ -114,10 +118,13 @@ def sso_login(body: SsoBody, db: Session = Depends(get_db),
     if user is None:
         user = User(username=uname,
                     password_hash=hash_password(_secrets.token_urlsafe(24)),
-                    must_change_password=False, display_name=uname)
+                    must_change_password=False, display_name=uname,
+                    role="viewer")
         db.add(user)
         db.commit()
+    audit.log("login.sso", user=user, target=user.username)
     return {"token": create_token(user), "username": user.username,
             "display_name": user.display_name,
+            "role": user.role or "viewer",
             "must_change_password": False,
             "storage_chosen": bool(load_config().get("storage_chosen"))}

@@ -4,13 +4,15 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 
-from ..db import get_session_factory
-from ..deps import get_current_user
+from ..db import get_session_factory, schema_status
+from .. import audit
+from ..deps import require_admin, require_admin_loose
 from ..errors import ApiError
 from ..models import User
 from ..settings import load_config, save_config
+from ..version import APP_STARTED_AT, APP_VERSION
 
 router = APIRouter(prefix="/api/setup", tags=["setup"])
 
@@ -22,7 +24,7 @@ VENDORS = [
 
 
 @router.get("/status")
-def setup_status(request: Request):
+def setup_status():
     cfg = load_config()
     storage = cfg.get("storage") or {"type": "sqlite"}
     public = {"type": storage.get("type", "sqlite")}
@@ -44,14 +46,17 @@ def setup_status(request: Request):
             admin_exists = False
     from ..db import current_storage, is_fallback, last_error
     sched = cfg.get("scheduler") or {}
-    # version 给在线升级的执行器核对「新版本是否真的起来了」，页面上的版本号也取自这里
+    # version 给在线升级的执行器核对「新版本是否真的起来了」，页面上的版本号也取自这里；
+    # started_at 用来区分「重启过的新进程」和还没退出的旧进程
     return {
-        "version": request.app.version,
+        "version": APP_VERSION,
+        "started_at": APP_STARTED_AT,
         "storage": public,
         "storage_chosen": bool(cfg.get("storage_chosen")),
         "running_storage": current_storage(),
         "database_ready": is_ready(),
         "database_error": last_error(),
+        "schema": schema_status(),
         "fallback": is_fallback(),
         "admin_exists": admin_exists,
         "vendors": VENDORS,
@@ -80,7 +85,7 @@ def _server_engine(form: MysqlForm):
 
 
 @router.post("/test")
-def test_connection(form: MysqlForm, _=Depends(get_current_user)):
+def test_connection(form: MysqlForm, _=Depends(require_admin_loose)):
     """测试 MySQL 连接（不落盘、不切换）。"""
     try:
         eng = _server_engine(form)
@@ -90,6 +95,8 @@ def test_connection(form: MysqlForm, _=Depends(get_current_user)):
                 "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
                 "WHERE SCHEMA_NAME=:n"), {"n": form.database}).fetchone()
         eng.dispose()
+        audit.log("setup.test_db", target=form.host,
+                  detail={"database": form.database})
         return {"ok": True, "database_exists": bool(row)}
     except Exception as e:
         raise ApiError(400, "DB_CONNECT_FAILED", "连接失败：{}".format(e))
@@ -102,7 +109,7 @@ class SchedulerBody(BaseModel):
 
 
 @router.post("/scheduler")
-def save_scheduler(body: SchedulerBody, _=Depends(get_current_user)):
+def save_scheduler(body: SchedulerBody, user=Depends(require_admin)):
     """保存定时采集配置;保存后调度器立即按新配置生效(启用时先执行一轮)。"""
     from .. import scheduler as sched
 
@@ -112,6 +119,9 @@ def save_scheduler(body: SchedulerBody, _=Depends(get_current_user)):
                         "collect_on_start": body.collect_on_start}
     save_config(cfg)
     sched.on_config_changed()
+    audit.log("setup.scheduler", user=user,
+              detail={"enabled": body.enabled, "interval_min": body.interval_min,
+                      "collect_on_start": body.collect_on_start})
     msg = ("定时采集已启用，每 {} 分钟一轮（启用后立即执行一次）".format(
         body.interval_min) if body.enabled else "定时采集已停用")
     msg += "；服务启动时{}立即采集一轮".format(
@@ -131,7 +141,7 @@ class StorageChoice(BaseModel):
 
 @router.post("/storage")
 def choose_storage(body: StorageChoice,
-                   user=Depends(get_current_user)):
+                   user=Depends(require_admin_loose)):
     """选择/切换存储方案。要求已登录且已完成改密。
 
     切 MySQL 且 migrate_data=true 时,把当前 SQLite 库的全部数据
@@ -219,8 +229,7 @@ def choose_storage(body: StorageChoice,
     cfg["storage"] = storage
     cfg["storage_chosen"] = True
     save_config(cfg)
+    audit.log("setup.storage", user=user, target=storage.get("type", ""),
+              detail={"migrate": body.migrate_data})
     return {"ok": True, "storage": storage,
             "message": "存储方案已保存"}
-
-
-

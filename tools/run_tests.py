@@ -17,14 +17,32 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT = ["test_parser.py", "test_offline.py", "test_restore_file.py",
-           "test_startup_collect.py", "test_ssh_compat.py", "test_upgrade.py"]
+           "test_startup_collect.py", "test_ssh_compat.py", "test_upgrade.py",
+           "test_migrations.py", "test_rbac.py"]
+# 测试脚本的临时目录一律用 tempfile；这个模式只是防止沙箱环境退回项目内时留下残余
 IGNORE = shutil.ignore_patterns("__pycache__", "data", "config.json", "backups",
-                                "logs", "*.log", "*.db")
+                                "logs", "*.log", "*.db", "_ipam_upgrade_test*",
+                                "_ipam_migration_test*", "_ipam_rbac_test*")
 
 
 def main(argv):
     names = argv or DEFAULT
-    tmp = tempfile.mkdtemp(prefix="ipam_test_")
+    # 某些 Windows 沙箱会给 tempfile.mkdtemp 创建 0700 ACL，导致副本内无法再建子目录；
+    # 探测不可用时退到项目同级的普通目录（结束会递归清理）。
+    tmp = None
+    candidate = None
+    try:
+        candidate = tempfile.mkdtemp(prefix="ipam_test_")
+        probe = os.path.join(candidate, "_probe")
+        os.mkdir(probe)
+        os.rmdir(probe)
+        tmp = candidate
+    except Exception:
+        if candidate:
+            shutil.rmtree(candidate, ignore_errors=True)
+        tmp = os.path.join(os.path.dirname(ROOT), ".ipam_test_tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
     failed = []
     try:
         # tools/ 也要带上：test_upgrade.py 的端到端用例要从安装目录结构里找执行器

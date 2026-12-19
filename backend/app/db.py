@@ -7,6 +7,7 @@
 """
 import threading
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -174,6 +175,74 @@ def _migrate_legacy(engine) -> None:
             conn.execute(text(s))
 
 
+def _migrate_rbac(engine) -> None:
+    """旧库 users 表补 role 列；已有账号按管理员处理以保留现有能力。"""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    tables = set(insp.get_table_names())
+    if "users" not in tables:
+        return
+    cols = {c["name"] for c in insp.get_columns("users")}
+    if "role" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "ALTER TABLE users ADD COLUMN role VARCHAR(16) "
+                "NOT NULL DEFAULT 'admin'"))
+            conn.execute(text(
+                "UPDATE users SET role='admin' WHERE role IS NULL OR role=''"))
+
+
+_MIGRATIONS = (
+    ("001", "legacy_columns", _migrate_legacy),
+    ("002", "rbac_role", _migrate_rbac),
+)
+
+
+def run_migrations(engine) -> None:
+    """按版本执行存量库迁移；迁移表记录已应用版本，重复启动不会重跑。"""
+    from sqlalchemy import inspect, text
+
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version VARCHAR(32) NOT NULL PRIMARY KEY, "
+            "name VARCHAR(128) NOT NULL, applied_at DATETIME)"))
+    applied = set()
+    with engine.connect() as conn:
+        try:
+            applied = {str(r[0]) for r in conn.execute(
+                text("SELECT version FROM schema_migrations"))}
+        except Exception:
+            applied = set()
+    for version, name, fn in _MIGRATIONS:
+        if version in applied:
+            continue
+        fn(engine)
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO schema_migrations(version, name, applied_at) "
+                "VALUES (:v, :n, :t)"), {"v": version, "n": name,
+                                        "t": datetime.now()})
+
+
+def schema_status() -> dict:
+    """当前 schema 版本与待执行迁移，供状态页/升级预检使用。"""
+    engine = _state.get("engine")
+    if engine is None:
+        return {"current": "", "pending": [], "error": "数据库未连接"}
+    try:
+        with engine.connect() as conn:
+            applied = {str(r[0]) for r in conn.execute(
+                text("SELECT version FROM schema_migrations"))}
+        pending = [v for v, _, _ in _MIGRATIONS if v not in applied]
+        current = max(applied) if applied else ""
+        return {"current": current, "pending": pending, "error": ""}
+    except Exception as e:
+        return {"current": "", "pending": [v for v, _, _ in _MIGRATIONS],
+                "error": str(e)}
+
+
 def seed_ip_fields() -> None:
     """字段定义表为空时写入默认的四个 IP 登记字段。"""
     from .models import DEFAULT_IP_FIELDS, IpField
@@ -187,9 +256,9 @@ def seed_ip_fields() -> None:
 
 
 def post_create():
-    """建表后的收尾：存量列迁移 + 默认字段种子。"""
+    """建表后的收尾：版本化迁移 + 默认字段种子。"""
     assert _state["engine"] is not None
-    _migrate_legacy(_state["engine"])
+    run_migrations(_state["engine"])
     seed_ip_fields()
 
 
@@ -268,6 +337,7 @@ def seed_admin() -> bool:
                 password_hash=hash_password("Admin@123"),
                 must_change_password=True,
                 display_name="Administrator",
+                role="admin",
             ))
             db.commit()
             return True

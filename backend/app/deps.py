@@ -48,3 +48,28 @@ def require_user(user: User = Depends(_authenticate)) -> User:
     if not load_config().get("storage_chosen"):
         raise ApiError(403, "STORAGE_SETUP_REQUIRED", "请先选择数据存储方案")
     return user
+
+
+def _role(user: User) -> str:
+    return str(getattr(user, "role", "") or "admin").lower()
+
+
+def require_operator(user: User = Depends(require_user)) -> User:
+    """管理员或操作员：允许业务写操作，不允许系统级危险操作。"""
+    if _role(user) not in ("admin", "operator"):
+        raise ApiError(403, "FORBIDDEN", "当前账号没有操作权限")
+    return user
+
+
+def require_admin(user: User = Depends(require_user)) -> User:
+    """系统设置、升级、备份恢复、存储切换等仅管理员可执行。"""
+    if _role(user) != "admin":
+        raise ApiError(403, "FORBIDDEN", "该操作仅管理员可执行")
+    return user
+
+
+def require_admin_loose(user: User = Depends(get_current_user)) -> User:
+    """首次存储选择等初始化接口使用：要求管理员，但允许尚未选择存储方案。"""
+    if _role(user) != "admin":
+        raise ApiError(403, "FORBIDDEN", "该操作仅管理员可执行")
+    return user

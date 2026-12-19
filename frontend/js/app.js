@@ -61,6 +61,11 @@ const store = {
   set user(v) { v ? localStorage.setItem("ipam_user", JSON.stringify(v)) : localStorage.removeItem("ipam_user"); },
 };
 
+const roleOf = () => (store.user && store.user.role) || "admin";
+const isAdmin = () => roleOf() === "admin";
+const canOperate = () => ["admin", "operator"].includes(roleOf());
+const ROLE_TEXT = { admin: "管理员", operator: "操作员", viewer: "只读" };
+
 async function api(path, { method = "GET", body, silent = false } = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -86,6 +91,8 @@ async function api(path, { method = "GET", body, silent = false } = {}) {
       if (location.hash !== "#/change-password") location.hash = "#/change-password";
     } else if (code === "STORAGE_SETUP_REQUIRED") {
       if (location.hash !== "#/storage") location.hash = "#/storage";
+    } else if (code === "MAINTENANCE") {
+      if (!silent) toast(msg, "info");
     } else if (!silent) {
       toast(msg, "error");
     }
@@ -197,6 +204,7 @@ const ICONS = {
   wifi: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12" y2="20"/></svg>`,
   pulse: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
   doc: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
+  key: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`,
 };
 
 /* ---------------- Tooltip ---------------- */
@@ -395,7 +403,7 @@ function viewLogin() {
     <div class="field"><label>密码</label><input class="input" id="lg-pass" type="password" placeholder="请输入密码" autocomplete="current-password"></div>
     <button class="btn btn-primary" id="lg-btn" style="width:100%;margin-top:8px;padding:12px">登 录</button>
     <div class="auth-tip">初始账号：admin ／ Admin@123（首次登录强制修改密码）</div>
-    <div class="auth-foot">Nebula IPAM v1.15 · 网络拓扑 · 端口接线表 · 全局搜索 · CSV 导入</div>
+    <div class="auth-foot">Nebula IPAM v1.16 · 在线升级 · 网络拓扑 · 端口接线表 · 全局搜索 · CSV 导入</div>
   `);
 
   const doLogin = async () => {
@@ -407,7 +415,8 @@ function viewLogin() {
     try {
       const r = await api("/api/auth/login", { method: "POST", body: { username, password } });
       store.token = r.token;
-      store.user = { username: r.username, must_change_password: r.must_change_password, storage_chosen: r.storage_chosen };
+      store.user = { username: r.username, role: r.role || "admin",
+        must_change_password: r.must_change_password, storage_chosen: r.storage_chosen };
       if (r.must_change_password) {
         location.hash = "#/change-password";
       } else if (!r.storage_chosen) {
@@ -474,7 +483,9 @@ function buildShell(active) {
     { id: "governance", href: "#/app/governance", label: "数据治理", icon: ICONS.doc },
     { id: "hosts", href: "#/app/hosts", label: "主机监控", icon: ICONS.wifi },
     { id: "reports", href: "#/app/reports", label: "巡检报告", icon: ICONS.pulse },
-    { id: "settings", href: "#/app/settings", label: "系统设置", icon: ICONS.gear },
+    // 操作员 / 只读用户进不了「系统设置」，改自己密码的入口单独给一个
+    ...(isAdmin() ? [{ id: "settings", href: "#/app/settings", label: "系统设置", icon: ICONS.gear }]
+                  : [{ id: "password", href: "#/change-password", label: "修改密码", icon: ICONS.key }]),
   ];
   const u = store.user || {};
   $("#app").innerHTML = `
@@ -493,7 +504,7 @@ function buildShell(active) {
       </nav>
       <div class="side-foot">
         <div class="avatar">${esc((u.username || "?").charAt(0).toUpperCase())}</div>
-        <div class="side-user"><b>${esc(u.username || "")}</b><span>管理员</span></div>
+        <div class="side-user"><b>${esc(u.username || "")}</b><span>${esc(ROLE_TEXT[roleOf()] || roleOf())}</span></div>
         <button class="icon-btn" id="btn-logout" title="退出登录">⏻</button>
       </div>
     </aside>
@@ -1513,6 +1524,7 @@ async function viewSubnetGrid(subnetId) {
       `<a href="#/app/subnets" style="color:var(--muted);font-size:14px;font-weight:400;margin-right:8px">← 返回</a>${esc(s.name)} <span class="mono" style="font-size:14px;color:var(--muted);font-weight:400">${esc(s.cidr)}</span>`,
       `${s.gateway ? "网关 " + esc(s.gateway) + " · " : ""}${s.description ? esc(s.description) + " · " : ""}已用 <b class="num">${t.used || 0}</b> / 可用 <b class="num">${t.usable || 0}</b>（${occ}%）`,
       `<input class="input" id="grid-search" placeholder="搜索 IP，如 .100">
+       ${canOperate() ? '<button class="btn btn-ghost" id="grid-bulk">批量操作</button>' : ""}
        <button class="btn btn-ghost" id="grid-refresh">⟳ 刷新</button>`
     )}
     <div class="card grid-toolbar" style="margin-bottom:18px;padding:12px 18px">
@@ -1650,6 +1662,66 @@ async function viewSubnetGrid(subnetId) {
     }
   }
   $("#grid-refresh").onclick = () => viewSubnetGrid(subnetId);
+  if ($("#grid-bulk")) $("#grid-bulk").onclick = () => openBulkModal(subnetId, () => viewSubnetGrid(subnetId));
+}
+
+function openBulkModal(subnetId, reload) {
+  const fdefs = (_gridPage && _gridPage.fields) || [];
+  const fieldHtml = fdefs.map(f =>
+    `<div class="field"><label>${esc(f.label)}</label>
+      <input class="input" id="bulk-field-${esc(f.key)}" maxlength="255"></div>`).join("");
+  const body = `
+    <div class="field"><label>操作</label>
+      <select class="input" id="bulk-action">
+        <option value="register">登记（已登记）</option>
+        <option value="reserve">保留（已保留）</option>
+        <option value="free">释放（删除登记信息）</option>
+      </select></div>
+    <div class="field"><label>IP 列表（每行一个，也支持逗号 / 空格分隔）</label>
+      <textarea class="input" id="bulk-ips" style="width:100%;height:140px;resize:vertical;font-family:Consolas,monospace"
+        placeholder="192.168.1.20&#10;192.168.1.21, 192.168.1.22"></textarea></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="field"><label>主机名（可选）</label><input class="input" id="bulk-hostname" maxlength="128"></div>
+      <div class="field"><label>描述（可选）</label><input class="input" id="bulk-desc" maxlength="255"></div>
+    </div>
+    ${fieldHtml}
+    <div class="muted" style="font-size:12px;margin:4px 0 8px">
+      留空的主机名 / 字段不会覆盖已有值；释放只删除登记信息，不清除 ARP 历史。
+    </div>
+    <div id="bulk-result"></div>`;
+  const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+  const run = h(`<button class="btn btn-primary">执行批量操作</button>`);
+  const m = openModal({ title: "批量操作 IP", wide: true, body, footer: [cancel, run] });
+  cancel.onclick = m.close;
+  run.onclick = async () => {
+    const ips = ($("#bulk-ips").value || "").split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
+    if (!ips.length) { toast("请填写至少一个 IP", "error"); return; }
+    const fields = {};
+    fdefs.forEach(f => {
+      const v = ($(`#bulk-field-${f.key}`).value || "").trim();
+      if (v) fields[f.key] = v;
+    });
+    const btn = run;
+    btn.disabled = true; btn.textContent = "执行中…";
+    try {
+      const r = await api(`/api/subnets/${subnetId}/ips/bulk`, {
+        method: "POST", body: {
+          action: $("#bulk-action").value,
+          ips,
+          hostname: $("#bulk-hostname").value.trim() || null,
+          description: $("#bulk-desc").value.trim() || null,
+          fields,
+        },
+      });
+      $("#bulk-result").innerHTML = `<div class="muted-box">
+        已处理 <b class="num">${r.ok}</b> 个地址，失败 ${(r.failed || []).length} 个。
+        ${(r.failed || []).length ? `<div class="imp-fail" style="margin-top:8px">${r.failed.map(x =>
+          `${esc(x.ip)}：${esc(x.reason)}`).join("<br>")}</div>` : ""}
+      </div>`;
+      if (r.ok) { reload && reload(); }
+    } catch (e) { /* toast 已弹 */ }
+    btn.disabled = false; btn.textContent = "执行批量操作";
+  };
 }
 
 function buildCellTip(c) {
@@ -2807,7 +2879,7 @@ function openImportModal(reload) {
   fileInput.onchange = () => {
     const f = fileInput.files && fileInput.files[0];
     if (!f) return;
-    runImport(f);
+    previewImport(f);
   };
 
   const cancel = h(`<button class="btn btn-ghost">关闭</button>`);
@@ -2851,6 +2923,33 @@ function openImportModal(reload) {
       if (r.ok) { reload && reload(); }
     } catch (e) {
       box.innerHTML = `<div class="imp-fail">导入失败:${esc(e.message || e)}</div>`;
+    }
+  }
+
+  async function previewImport(f) {
+    const box = $("#imp-result", m.body);
+    box.innerHTML = `<div class="muted" style="padding:10px 0">正在预览 ${esc(f.name)} …</div>`;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    try {
+      const res = await fetch("/api/subnets/import?preview=true", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + store.token },
+        body: fd,
+      });
+      const r = await res.json();
+      if (!res.ok) { toast(r.detail || "预览失败", "error"); return; }
+      const failed = r.failed || [];
+      box.innerHTML = `
+        <div class="imp-ok">预览：新增 <b class="num">${r.create || 0}</b> 条，更新
+          <b class="num">${r.update || 0}</b> 条，跳过 ${r.skipped || 0} 条，失败 ${failed.length} 条</div>
+        ${failed.length ? `<div class="imp-fail"><b>失败明细：</b>${failed.map(x =>
+          `<div>第 ${x.line} 行 · ${esc(x.ip || "—")} — ${esc(x.reason)}</div>`).join("")}</div>` : ""}
+        <button class="btn btn-primary" id="imp-confirm" style="margin-top:10px">确认导入</button>`;
+      const confirmBtn = $("#imp-confirm");
+      if (confirmBtn) confirmBtn.onclick = () => runImport(f);
+    } catch (e) {
+      box.innerHTML = `<div class="imp-fail">预览失败：${esc(e.message || e)}</div>`;
     }
   }
 }
@@ -2995,6 +3094,79 @@ async function waitUpgrade(id, onDown, timeoutMs) {
   return null;
 }
 
+/* 升级记录：最近 50 次升级 / 回退，谁在什么时候用哪个包做了什么、结果如何 */
+async function openUpgradeHistory() {
+  let data;
+  try { data = await api("/api/upgrade/history", { silent: true }); }
+  catch (e) { toast("升级记录读取失败", "error"); return; }
+  const stageText = { running: ["执行中", "warn"], done: ["成功", "ok"],
+                      rolled_back: ["已回退", "warn"], failed: ["失败", "err"] };
+  const rows = (data.items || []).map(x => {
+    const st = stageText[x.stage] || [x.stage || "—", "neu"];
+    return `<tr>
+      <td style="white-space:nowrap;font-size:12px;color:var(--muted)">${esc(fmtDT(x.at))}</td>
+      <td>${x.action === "rollback" ? '<span class="badge violet">回退</span>' : '<span class="badge info">升级</span>'}</td>
+      <td class="mono" style="font-size:12px;white-space:nowrap">v${esc(x.from_version || "?")} → v${esc(x.to_version || "?")}</td>
+      <td>${esc(x.by || "—")}</td>
+      <td style="font-size:12px;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+          title="${esc(x.package || "")}${x.sha256 ? "  SHA-256 " + esc(x.sha256) : ""}">${esc(x.package || "—")}
+        ${x.signature === "verified" ? ' <span class="badge ok">已签名</span>' : ""}
+        ${x.verified ? ' <span class="badge ok">已校验</span>' : ""}</td>
+      <td class="mono" style="font-size:12px">${esc(x.backup || "—")}</td>
+      <td style="min-width:150px"><span class="badge ${st[1]}">${st[0]}</span>
+        ${x.message && x.stage !== "done" ? `<div style="font-size:12px;color:var(--muted);max-width:240px">${esc(String(x.message).split("\n")[0])}</div>` : ""}</td>
+    </tr>`;
+  }).join("");
+  const items = data.items || [];
+  const close = h(`<button class="btn btn-ghost">关闭</button>`);
+  const m = openModal({
+    title: "升级记录（最近 50 次）", wide: true,
+    body: items.length
+      ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>时间</th><th>操作</th><th>版本</th><th>操作人</th><th>升级包</th><th>操作前的备份</th><th>结果</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>`
+      : `<div class="muted-box">还没有升级记录。</div>`,
+    footer: [close],
+  });
+  close.onclick = m.close;
+}
+
+/* 升级包签名设置：配置发布机的 Ed25519 公钥，可设为「必须是签名包才装」 */
+async function openUpgradeSecurity(refresh) {
+  let cfg;
+  try { cfg = await api("/api/upgrade/security", { silent: true }); }
+  catch (e) { toast("签名设置读取失败", "error"); return; }
+  const body = `
+    <div class="up-result warn">默认只按包里的文件清单核对 SHA-256，任何人都能做出结构合法的包。要确认「包是可信的发布者做的」，就用 Ed25519 签名：
+      私钥只放在发布机（<span class="mono">python tools/make_upgrade_key.py</span> 生成），公钥填在这里。
+      勾选「强制要求签名」后，没签名或签名不对的包会被直接拒绝。</div>
+    <div class="field"><label>升级公钥（PEM）</label>
+      <textarea class="input" id="up-pubkey" spellcheck="false"
+        style="width:100%;height:170px;resize:vertical;font-family:Consolas,monospace;font-size:11px"
+        placeholder="-----BEGIN PUBLIC KEY-----">${esc(cfg.public_key || "")}</textarea></div>
+    <label style="display:flex;gap:8px;align-items:center;color:var(--muted);font-size:13px;margin-top:8px">
+      <input type="checkbox" id="up-require-sign" ${cfg.require_signature ? "checked" : ""}>强制要求签名升级包</label>
+    <div id="up-sec-err"></div>`;
+  const cancel = h(`<button class="btn btn-ghost">取消</button>`);
+  const save = h(`<button class="btn btn-primary">保存</button>`);
+  const m = openModal({ title: "升级包签名设置", wide: true, body, footer: [cancel, save] });
+  cancel.onclick = m.close;
+  save.onclick = async () => {
+    save.disabled = true; save.textContent = "保存中…";
+    try {
+      await api("/api/upgrade/security", { method: "POST", silent: true, body: {
+        public_key: $("#up-pubkey", m.body).value.trim(),
+        require_signature: $("#up-require-sign", m.body).checked } });
+      toast("签名设置已保存", "success");
+      m.close();
+      refresh && refresh();
+    } catch (e) {
+      $("#up-sec-err", m.body).innerHTML = `<div class="up-result err">${esc(e.message)}</div>`;
+    }
+    save.disabled = false; save.textContent = "保存";
+  };
+}
+
 /* 版本升级弹窗：选文件 → 上传并读出版本与升级说明 → 询问 → 自动备份 → 最终确认 → 执行 */
 function openUpgradeModal(refresh, opts) {
   opts = opts || {};
@@ -3036,7 +3208,7 @@ function openUpgradeModal(refresh, opts) {
       <div class="up-drop" id="up-drop">
         <div class="up-drop-ico">⬆</div>
         <div class="up-drop-main">把升级包（zip）拖到这里，或 <button class="link-btn" id="up-pick">选择文件</button></div>
-        <div class="muted" style="font-size:12px;margin-top:6px">升级包 = 用 release.bat 生成的版本目录，整个目录压缩成一个 zip（不超过 ${esc(opts.maxUploadMb || 400)}MB）</div>
+        <div class="muted" style="font-size:12px;margin-top:6px">升级包 = 用 release.bat 生成的版本目录整个压缩成的 zip，或 python tools/make_upgrade.py 生成的 zip（不超过 ${esc(opts.maxUploadMb || 400)}MB）</div>
       </div>
       <input type="file" id="up-file" accept=".zip,application/zip" style="display:none">
       <div id="up-err"></div>`;
@@ -3082,31 +3254,49 @@ function openUpgradeModal(refresh, opts) {
       });
   };
 
-  /* ③ 版本与升级说明 → 询问是否升级 */
+  /* ③ 版本、升级说明、数据库预检、签名状态 → 询问是否升级 */
   const stepReview = d => {
-    const ok = d.newer;
+    const sig = d.signature || {}, db = d.db || {};
+    const sigHtml = sig.status === "verified" ? '<span class="badge ok">Ed25519 签名有效</span>'
+      : sig.status === "no_public_key" ? '<span class="badge warn">已签名，但本机没有配置公钥</span>'
+      : '<span class="badge warn">未签名</span>';
+    const dbHtml = db.ready === undefined ? "" : `
+      <div class="up-dbline">
+        <span>数据库</span><b>${esc(db.storage === "mysql" ? "MySQL" : "SQLite")}${esc(db.server_version ? " " + db.server_version : "")}${esc(db.database ? " / " + db.database : "")}</b>
+        ${db.fallback ? '<span class="badge warn">MySQL 回退 SQLite</span>' : ""}
+        ${db.ok ? '<span class="badge ok">升级前检查通过</span>' : '<span class="badge err">检查未通过</span>'}
+        ${db.schema_version ? `<span>结构版本 ${esc(db.schema_version)}</span>` : ""}
+      </div>
+      ${db.warning ? `<div class="up-result err">${esc(db.warning)}</div>` : ""}`;
+    const warns = (d.warnings || []).map(w => `<li>${esc(w)}</li>`).join("");
+    const ok = (d.newer || d.same) && db.ok !== false;
     B.innerHTML = `
       <div class="up-ver">
         <div class="up-ver-item"><div class="muted" style="font-size:12px">当前版本</div><div class="up-ver-num">v${esc(d.current_version)}</div></div>
         <div class="up-ver-arrow">→</div>
-        <div class="up-ver-item"><div class="muted" style="font-size:12px">升级包版本</div><div class="up-ver-num ${ok ? "ok" : "err"}">v${esc(d.version)}</div></div>
+        <div class="up-ver-item"><div class="muted" style="font-size:12px">${d.same ? "升级包版本（与当前相同）" : "升级包版本"}</div><div class="up-ver-num ${ok ? "ok" : "err"}">v${esc(d.version)}</div></div>
         <div class="up-ver-meta muted">
-          ${d.built_at ? `生成时间 ${esc(d.built_at)}<br>` : ""}${d.commit ? `提交 ${esc(d.commit)}<br>` : ""}
+          ${d.summary ? esc(d.summary) + "<br>" : ""}${d.built_at ? `生成时间 ${esc(d.built_at)}<br>` : ""}${d.commit ? `提交 ${esc(d.commit)}<br>` : ""}
           ${d.file_count} 个文件，${upSize(d.total_size)}<br>
-          文件校验：${d.verified ? '<span class="badge ok">与发布清单一致</span>' : '<span class="badge warn">没有文件清单，只做了基本检查</span>'}
+          文件校验：${d.verified ? '<span class="badge ok">与发布清单一致</span>' : '<span class="badge warn">没有文件清单，只做了基本检查</span>'}<br>
+          签名：${sigHtml}
         </div>
       </div>
+      ${dbHtml}
       <div class="up-notes">
         <div class="up-notes-title">升级说明</div>
         ${d.notes && d.notes.length ? `<ul>${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : '<div class="muted">这个发布包没有附带升级说明</div>'}
       </div>
+      ${warns ? `<div class="up-result warn"><b>需要注意：</b><ul style="margin:4px 0 0 18px">${warns}</ul></div>` : ""}
       ${d.skipped && d.skipped.length ? `<div class="up-result warn">升级包里带着运行数据（${d.skipped.slice(0, 3).map(esc).join("、")}${d.skipped.length > 3 ? " 等" : ""}），已忽略，不会覆盖本机的数据与配置。</div>` : ""}
-      ${ok ? '<div class="up-result warn">确定要从当前版本升级到 v' + esc(d.version) + ' 吗？下一步会先自动备份当前数据。</div>'
-           : '<div class="up-result err">升级包的版本不高于当前版本，不能用它升级。</div>'}
+      ${!ok ? (d.lower ? '<div class="up-result err">升级包的版本低于当前版本，不能用它升级。</div>'
+                       : '<div class="up-result err">这次不能升级：请先处理上面标出的问题。</div>')
+            : (d.same ? '<div class="up-result warn">升级包与当前版本相同：将按同版本重新安装（程序文件原样覆盖，数据不动）。要继续吗？下一步会先自动备份当前数据。</div>'
+                      : '<div class="up-result warn">确定要从当前版本升级到 v' + esc(d.version) + ' 吗？下一步会先自动备份当前数据。</div>')}
       <div id="up-err"></div>`;
     if (!ok) { setFoot(btn("关闭", "btn-ghost", () => m.close())); return; }
     setFoot(btn("取消", "btn-ghost", () => m.close()),
-            btn("是，继续（先备份）", "btn-primary", () => stepBackup(d)));
+            btn(d.same ? "是，重新安装（先备份）" : "是，继续（先备份）", "btn-primary", () => stepBackup(d)));
   };
 
   /* ④ 自动备份 → 最终确认 */
@@ -3122,7 +3312,7 @@ function openUpgradeModal(refresh, opts) {
       return;
     }
     B.innerHTML = `
-      <div class="up-result ok">已自动备份：${esc(r.backup || "（当前使用 MySQL，数据不在本机，无需备份）")}
+      <div class="up-result ok">已自动备份：${esc(r.backup || "（没有生成备份文件）")}
         <div class="muted" style="font-size:12px;margin-top:4px">${esc(r.backup_note || "")}</div></div>
       <div class="up-check">
         <div><b>确认后自动执行：</b></div>
@@ -3136,7 +3326,7 @@ function openUpgradeModal(refresh, opts) {
       <div class="up-result warn">升级期间请不要关闭或刷新这个页面。确定升级吗？</div>
       <div id="up-err"></div>`;
     setFoot(btn("取消", "btn-ghost", () => m.close()),
-            btn("确认升级到 v" + d.version, "btn-danger", () => runUpgrade({ path: "/api/upgrade/apply", body: { id: d.id }, id: d.id, noun: "升级" })));
+            btn((d.same ? "确认重新安装 v" : "确认升级到 v") + d.version, "btn-danger", () => runUpgrade({ path: "/api/upgrade/apply", body: { id: d.id }, id: d.id, noun: "升级" })));
   };
 
   /* ⑤ 执行：受理后盯着服务停下来、再回来，把结果展示出来 */
@@ -3157,6 +3347,7 @@ function openUpgradeModal(refresh, opts) {
         <div class="up-result ok">${back ? `已回退到 v${esc(st.to_version)}，服务已重新启动。` : `升级完成：v${esc(st.from_version)} → v${esc(st.to_version)}，新版本已启动。`}
           <div class="muted" style="font-size:12px;margin-top:4px">替换了 ${st.installed || 0} 个文件；${bk}${!back && st.old_dir ? `；上一版本的程序文件保留在 <span class="mono">${esc(st.old_dir)}</span>` : ""}</div>
         </div>
+        ${(st.warnings || []).length ? `<div class="up-result warn">${st.warnings.map(esc).join("<br>")}</div>` : ""}
         <div class="muted" style="font-size:12px">页面即将自动刷新…</div>`;
       setFoot(btn("立即刷新", "btn-primary", () => location.reload()));
       toast(back ? `已回退到 v${st.to_version}` : `升级完成，当前版本 v${st.to_version}`, "success");
@@ -3212,9 +3403,10 @@ function openUpgradeModal(refresh, opts) {
 }
 
 async function viewSettings() {
+  if (!isAdmin()) { location.hash = "#/app/dashboard"; return; }
   const page = buildShell("settings");
   page.innerHTML = `
-    ${pageHead("系统设置", "定时采集、字段、账号、存储与系统信息")}
+    ${pageHead("系统设置", "定时采集、字段、账号、存储、版本升级与系统信息")}
       <div class="card" style="margin-bottom:18px">
         <h3>数据存储方案</h3>
         <div id="store-info" class="muted-box">加载中…</div>
@@ -3249,6 +3441,11 @@ async function viewSettings() {
         <div class="muted" style="font-size:12px;margin-top:8px">字段显示在网格 IP 登记弹窗、悬停详情与 CSV 导出中；停用/删除字段不影响已录入的数据。</div>
       </div>
       <div class="card" style="margin-bottom:0">
+        <h3>用户与角色</h3>
+        <div id="users-box" class="muted-box">加载中…</div>
+        <div class="muted" style="font-size:12px;margin-top:8px">管理员可分配 管理员 / 操作员 / 只读；不能降级最后一个管理员。</div>
+      </div>
+      <div class="card" style="margin-bottom:0">
         <h3>修改密码</h3>
         <div class="field"><label>当前密码</label><input class="input" id="st-old" type="password"></div>
         <div class="field"><label>新密码</label><input class="input" id="st-new" type="password" placeholder="至少 8 位，需包含字母和数字"></div>
@@ -3258,6 +3455,7 @@ async function viewSettings() {
       <div class="card" style="margin-bottom:0">
         <h3>系统信息</h3>
         <div id="sys-info" class="muted-box">加载中…</div>
+        <button class="btn btn-ghost" id="audit-btn" style="margin-top:10px">查看操作审计</button>
       </div>
     </div>
     <div class="card" style="margin-top:18px">
@@ -3302,6 +3500,32 @@ async function viewSettings() {
       $("#st-old").value = $("#st-new").value = $("#st-new2").value = "";
     } catch (e) { /* toast 已弹 */ }
     btn.disabled = false; btn.textContent = "修改密码";
+  };
+
+  $("#audit-btn").onclick = async () => {
+    let data;
+    try { data = await api("/api/audit?size=100", { silent: true }); }
+    catch (e) { toast("审计记录读取失败", "error"); return; }
+    const items = data.items || [];
+    const rows = items.map(x => `<tr>
+      <td style="white-space:nowrap;font-size:12px;color:var(--muted)">${esc(fmtDT(x.created_at))}</td>
+      <td>${esc(x.username || "—")} <span class="badge neu">${esc(ROLE_TEXT[x.role] || x.role || "—")}</span></td>
+      <td class="mono" style="font-size:12px">${esc(x.action || "")}</td>
+      <td class="mono" style="font-size:12px">${esc(x.ip || "—")}</td>
+      <td>${esc(x.target || "—")}</td>
+      <td style="max-width:260px;font-size:12px;color:var(--muted)">${esc(x.detail || "")}</td>
+    </tr>`).join("");
+    const close = h(`<button class="btn btn-ghost">关闭</button>`);
+    const m = openModal({
+      title: "操作审计（最近 100 条）", wide: true,
+      body: items.length
+        ? `<div class="table-wrap"><table class="table">
+            <thead><tr><th>时间</th><th>账号</th><th>动作</th><th>来源 IP</th><th>对象</th><th>详情</th></tr></thead>
+            <tbody>${rows}</tbody></table></div>`
+        : `<div class="muted-box">暂无操作记录。</div>`,
+      footer: [close],
+    });
+    close.onclick = m.close;
   };
 
   /* 定时采集 */
@@ -3377,6 +3601,34 @@ async function viewSettings() {
   };
   loadFields();
 
+  const loadUsers = async () => {
+    let data;
+    try { data = await api("/api/users", { silent: true }); }
+    catch (e) { $("#users-box").innerHTML = `<div class="muted-box">用户信息加载失败</div>`; return; }
+    const roleText = ROLE_TEXT;
+    $("#users-box").innerHTML = (data.items || []).length
+      ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>账号</th><th>名称</th><th style="width:130px">角色</th></tr></thead>
+          <tbody>${(data.items || []).map(u => `<tr>
+            <td class="mono">${esc(u.username)}</td>
+            <td>${esc(u.display_name || "—")}</td>
+            <td><select class="input user-role" data-id="${u.id}">
+              ${Object.entries(roleText).map(([k, v]) =>
+                `<option value="${k}" ${u.role === k ? "selected" : ""}>${v}</option>`).join("")}
+            </select></td>
+          </tr>`).join("")}</tbody></table></div>`
+      : `<div class="muted-box">暂无用户</div>`;
+    $$(".user-role").forEach(sel => sel.onchange = async () => {
+      try {
+        await api(`/api/users/${sel.dataset.id}/role`, {
+          method: "PUT", body: { role: sel.value }});
+        toast("角色已更新", "success");
+        loadUsers();
+      } catch (e) { loadUsers(); }
+    });
+  };
+  loadUsers();
+
   try {
     const st = await api("/api/setup/status", { silent: true });
     const isMy = st.running_storage === "mysql";
@@ -3387,7 +3639,7 @@ async function viewSettings() {
           : `当前使用 <b>本地 SQLite</b> 存储（零配置，数据保存在服务器 data 目录）`);
     const cur = st.running_storage === "mysql" ? "sqlite" : "mysql";
     $("#store-info").innerHTML = `<div style="margin-bottom:12px">${storeHtml}</div>
-      <div class="muted" style="font-size:12px;margin-bottom:10px">切换存储方案会自动迁移当前管理员账号；子网、交换机等业务数据不会自动迁移。</div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">切换到 MySQL 时可以勾选「同时迁移当前 SQLite 的全部业务数据」；MySQL 连不上时系统会自动回退本地 SQLite 并在界面提示。</div>
       <button class="btn btn-ghost" id="store-switch">切换到${cur === "mysql" ? " MySQL" : " 本地 SQLite"}</button>`;
     $("#store-switch").onclick = () => { location.hash = "#/storage"; };
     const sch = st.scheduler || {};
@@ -3401,6 +3653,9 @@ async function viewSettings() {
       ["数据库", st.database_ready
         ? '<span class="badge ok">已连接</span>'
         : `<span class="badge err">未连接</span> <span style="font-size:12px;color:var(--dim)">${esc(st.database_error || "")}</span>`],
+      ["数据库迁移", (st.schema && st.schema.pending && st.schema.pending.length)
+        ? `<span class="badge err">待执行 ${st.schema.pending.join(", ")}</span>`
+        : `<span class="badge ok">当前 ${esc((st.schema && st.schema.current) || "—")}</span>`],
       ["定时采集", `${sch.enabled ? `<span class="badge ok">每 ${sch.interval_min} 分钟</span>` : '<span class="badge neu">停用</span>'} ${sch.collect_on_start === false ? "" : '<span class="badge ok">启动即采集</span>'}`],
       ["管理员账号", st.admin_exists ? "admin（已创建）" : "—"],
     ];
@@ -3434,7 +3689,10 @@ async function viewSettings() {
       <td style="color:var(--muted);font-size:12px">${fmtDT(f.created_at)}</td>
       <td style="white-space:nowrap">
         <button class="link-btn bk-dl" data-name="${esc(f.name)}">下载</button>
-        <button class="link-btn danger bk-rst" data-name="${esc(f.name)}">恢复</button>
+        ${f.restorable === false
+          ? `<span class="badge ${f.mysql_sql ? "ok" : "warn"}"
+              title="MySQL 备份需用数据库工具恢复">${f.mysql_sql ? "含 SQL 备份" : "MySQL 工具恢复"}</span>`
+          : `<button class="link-btn danger bk-rst" data-name="${esc(f.name)}">恢复</button>`}
         <button class="link-btn danger bk-del" data-name="${esc(f.name)}">删除</button>
       </td></tr>`).join("");
     $("#bk-list").innerHTML = (list.items || []).length
@@ -3540,18 +3798,34 @@ async function viewSettings() {
     } else if (last) {
       lastHtml = `<div class="up-last err">${esc(last.started_at || "")} 的一次升级没有完成：${esc(last.message || "")}</div>`;
     }
+    if (last && (last.warnings || []).length) {
+      lastHtml += `<div class="up-last warn">${last.warnings.map(esc).join("<br>")}</div>`;
+    }
+    const db = d.db || {};
+    const dbName = (db.storage === "mysql" ? "MySQL" : "SQLite")
+      + (db.server_version ? " " + db.server_version : "") + (db.database ? " / " + db.database : "");
+    const dbHtml = db.ready === undefined ? "" : `
+          <div class="up-db">数据库：<b>${esc(dbName)}</b>
+            ${db.fallback ? '<span class="badge warn">MySQL 回退 SQLite</span>' : ""}
+            ${db.ok ? '<span class="badge ok">升级前检查正常</span>' : '<span class="badge err">检查异常</span>'}
+            ${db.schema_version ? `<span>结构版本 ${esc(db.schema_version)}</span>` : ""}</div>
+          ${db.warning ? `<div class="up-last err">${esc(db.warning)}</div>` : ""}`;
+    const sec = d.security || {};
     box.innerHTML = `
       <div class="up-top">
         <div>
           <div class="up-cur">当前版本 <b>v${esc(d.current_version)}</b></div>
+          ${dbHtml}
           ${lastHtml}
         </div>
         <div class="up-btns">
           ${d.rollback_to && !d.in_progress ? `<button class="btn btn-ghost" id="up-rollback">回退到 v${esc(d.rollback_to)}</button>` : ""}
-          <button class="btn btn-primary" id="up-btn"${d.in_progress ? " disabled" : ""}>⬆ 上传升级包…</button>
+          <button class="btn btn-ghost" id="up-history">升级记录</button>
+          <button class="btn btn-ghost" id="up-security">签名设置${sec.require_signature ? ' <span class="badge ok">强制</span>' : ""}</button>
+          <button class="btn btn-primary" id="up-btn"${d.in_progress ? " disabled" : ""}>${d.in_progress ? "升级进行中…" : "⬆ 上传升级包…"}</button>
         </div>
       </div>
-      <div class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">升级包是用 release.bat 生成的版本目录压缩成的 zip。确认后自动备份当前数据、替换程序文件并重启服务（约 1 分钟），数据库与配置保持不变，不需要导出再导入。</div>`;
+      <div class="muted" style="font-size:12px;margin-top:8px;line-height:1.6">升级包是用 release.bat 生成的版本目录压缩成的 zip，或在项目目录运行 <span class="mono">python tools/make_upgrade.py</span> 直接生成。确认后先做数据库预检和自动备份，再替换程序文件并重启服务（约 1 分钟）；数据库与配置保持不变，不需要导出再导入。</div>`;
     if ($("#up-btn")) $("#up-btn").onclick = () => openUpgradeModal(loadUpgrade, { maxUploadMb: d.max_upload_mb });
     if ($("#up-rollback")) $("#up-rollback").onclick = async () => {
       if (await confirmDialog(
@@ -3560,6 +3834,8 @@ async function viewSettings() {
         openUpgradeModal(loadUpgrade, { rollback: true });
       }
     };
+    if ($("#up-history")) $("#up-history").onclick = openUpgradeHistory;
+    if ($("#up-security")) $("#up-security").onclick = () => openUpgradeSecurity(loadUpgrade);
   };
   loadUpgrade();
   loadBackup();
