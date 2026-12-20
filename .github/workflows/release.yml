@@ -43,8 +43,8 @@ jobs:
       - name: Build upgrade zip
         run: |
           set -euo pipefail
-          python tools/make_upgrade.py --out dist
-          find dist -type f -name '*.zip' -ls
+          python tools/make_upgrade.py --out "$RUNNER_TEMP/ipam-release"
+          find "$RUNNER_TEMP/ipam-release" -type f -name '*.zip' -ls
 
       - name: Generate release notes
         run: |
@@ -87,7 +87,7 @@ jobs:
           TAG: v${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          ZIP=$(find dist -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
+          ZIP=$(find "$RUNNER_TEMP/ipam-release" -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
           test -n "$ZIP" || { echo "未找到升级包 ipam-v${VERSION}-upgrade.zip"; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
             # 同一版本号已有 Release：刷新压缩包与说明（保持版本标签不变）
