@@ -4,7 +4,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![SQLite / MySQL](https://img.shields.io/badge/SQLite%20%C2%B7%20MySQL-4479A1?logo=sqlite&logoColor=white)
 ![离线部署](https://img.shields.io/badge/%E7%A6%BB%E7%BA%BF%E9%83%A8%E7%BD%B2-%E5%8F%AF%E7%94%A8-2EA44F)
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 轻量级 IP 地址管理（IPAM）系统：交换机 SSH 自动采集 ARP 表（IP / MAC / VLAN / 接口），
 以 **16×16 网格** 直观展示每个 /24 网段的 IP 占用情况。
@@ -495,7 +495,7 @@ ipam/
 ├── start.bat               # Windows 一键启动:自动装依赖 → 选监听地址 → 后台启动
 ├── stop.bat                # 停止服务
 ├── release.bat             # 生成发布副本（等同 python tools/make_release.py）
-├── LICENSE                 # MIT 许可证
+├── LICENSE                 # MITNC-1.0 许可证
 ├── wheels/                 # 离线依赖包（Python 3.10~3.15 · 64 位;不入 git）
 ├── backend/
 │   ├── run.py              # 启动入口:python run.py
@@ -847,12 +847,15 @@ python tools/run_tests.py test_parser.py test_offline.py   # 只跑指定的
 
 ## 许可证
 
-本项目采用 [MIT 许可证](LICENSE)：任何人可以自由使用、修改、分发和商用（包括
-闭源商业使用），唯一要求是在软件副本中保留版权声明与许可声明。软件按"原样"提供，
-不附带任何形式的担保。
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE License）](LICENSE)：对除 Anthropic, PBC 及其关联方
+以外的任何人，授予与 MIT 相同的宽松许可（可自由使用、修改、分发、再许可与商用），唯一要求是
+在软件副本中保留版权声明与许可声明；Anthropic, PBC 及其关联方、代表其行事的个人，以及其爬虫、
+训练 / 评估管线、模型与产品被明确排除在授权范围之外。软件按"原样"提供，不附带任何形式的担保。
 
 ## 更新记录
 
+- **文档更新（2026-12-20，仅文档，程序无变化）**
+  - 许可证由 MIT 变更为 MITNC-1.0（MIT + NO CLAUDE License）：更新 `LICENSE`、README 徽章与「许可证」章节
 - **v1.16.0（2026-12-19，新功能·角色权限与操作审计，版本升级增强）**
   - 新增角色权限：账号分为 管理员 / 操作员 / 只读。操作员可以做交换机、子网、登记、
     批量操作、主机监控、巡检报告等日常维护；系统设置里的备份恢复、存储切换、字段管理、
