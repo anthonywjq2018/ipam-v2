@@ -294,7 +294,7 @@ git 历史。清单里带每个文件的 SHA-256，上传时逐个核对。把�
 
 - 标签与标题取 `backend/app/version.py` 的版本号（如 `v1.16.0`），资源文件为
   `ipam-v<版本号>-upgrade.zip`；Release 说明取自本 README「更新记录」里对应版本的条目
-- 同一版本号已有 Release 时，会刷新其压缩包与说明，不新建重复标签；要发布新版本请先提升
+- 同一版本号已有 Release 时，会刷新其压缩包与说明并把标签移到本次提交，不新建重复标签；要发布新版本请先提升
   `backend/app/version.py` 的 `APP_VERSION`（并同步 `frontend/index.html` 的资源版本）
 - 工作流文件为 `.github/workflows/release.yml`，全程在 GitHub 云端运行，本机无需安装或执行脚本
 - `wheels/` 不入库，因此云端打出的包不含离线依赖（与本地生成一致；需要离线包时按上文自行生成）

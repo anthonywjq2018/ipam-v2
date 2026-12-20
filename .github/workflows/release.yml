@@ -90,7 +90,9 @@ jobs:
           ZIP=$(find "$RUNNER_TEMP/ipam-release" -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
           test -n "$ZIP" || { echo "未找到升级包 ipam-v${VERSION}-upgrade.zip"; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
-            # 同一版本号已有 Release：刷新压缩包与说明（保持版本标签不变）
+            # 同一版本号已有 Release：刷新压缩包与说明，并把版本标签移到本次提交
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
             gh release upload "$TAG" "$ZIP" --clobber
             gh release edit "$TAG" --title "Nebula IPAM v${VERSION}" --notes-file RELEASE_NOTES.md
             echo "已更新既有 Release：$TAG"
