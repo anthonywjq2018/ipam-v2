@@ -1,6 +1,6 @@
 name: Release
 
-# 推送到 main 或手动触发时，自动构建升级包并发布到 GitHub Releases。
+# 推送到 main 或手动触发时，云端自动生成离线依赖 wheel、打发布包并发布 GitHub Release。
 # 版本号取自 backend/app/version.py，标签形如 v1.16.0。
 on:
   push:
@@ -40,11 +40,27 @@ jobs:
           print("version=" + detect_version())
           PY
 
-      - name: Build upgrade zip
+      - name: Build offline wheels (Windows x64, Python 3.10~3.15)
         run: |
           set -euo pipefail
-          python tools/make_upgrade.py --out "$RUNNER_TEMP/ipam-release"
-          find "$RUNNER_TEMP/ipam-release" -type f -name '*.zip' -ls
+          python -m pip install --quiet --upgrade pip setuptools wheel
+          python tools/build_offline_wheels.py --out wheels
+          echo "wheel files: $(ls wheels/*.whl | wc -l)"
+          du -sh wheels
+
+      - name: Build release packages
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/ipam-release"
+          python tools/make_release.py --out "$OUT"
+          python tools/make_upgrade.py --out "$OUT"
+          VER="${{ steps.version.outputs.version }}"
+          VER_DIR=$(dirname "$(find "$OUT" -type f -name start.bat -print -quit)")
+          test -f "$VER_DIR/release.json"
+          cp -r "$VER_DIR" "$RUNNER_TEMP/ipam-v${VER}"
+          (cd "$RUNNER_TEMP" && python -m zipfile -c "ipam-v${VER}-release.zip" "ipam-v${VER}")
+          mv "$RUNNER_TEMP/ipam-v${VER}-release.zip" "$(dirname "$VER_DIR")/"
+          find "$OUT" -type f -name '*.zip' -exec ls -lh {} \;
 
       - name: Generate release notes
         run: |
@@ -66,11 +82,12 @@ jobs:
           lines += [
               "### 下载",
               "",
-              f"- `ipam-v{version}-upgrade.zip`：升级包（程序文件 + `release.json` 文件校验清单 + 《版本信息.txt》）",
+              f"- `ipam-v{version}-release.zip`：完整发布副本（含 `wheels/` 离线依赖），用于全新部署 / 无网环境",
+              f"- `ipam-v{version}-upgrade.zip`：升级包（含 `wheels/` 离线依赖 + `release.json` 文件校验清单 + 《版本信息.txt》）",
               "",
               "### 使用方式",
               "",
-              f"- 全新部署：解压后进入 `ipam-v{version}/` 目录，双击 `start.bat`（离线依赖 `wheels/` 不随仓库分发，首次启动联网自动安装）",
+              f"- 全新部署：解压 `ipam-v{version}-release.zip`，进入 `ipam-v{version}/` 目录，双击 `start.bat`（自动使用 `wheels/` 离线安装依赖，无需联网）",
               f"- 在线升级：在旧版本「系统设置 → 版本升级」里上传 `ipam-v{version}-upgrade.zip`",
               "",
               f"构建提交：`{os.environ.get('GITHUB_SHA', '')[:7]}`（分支 `{os.environ.get('GITHUB_REF_NAME', '')}`）",
@@ -87,17 +104,20 @@ jobs:
           TAG: v${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          ZIP=$(find "$RUNNER_TEMP/ipam-release" -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
-          test -n "$ZIP" || { echo "未找到升级包 ipam-v${VERSION}-upgrade.zip"; exit 1; }
+          OUT="$RUNNER_TEMP/ipam-release"
+          UPGRADE_ZIP=$(find "$OUT" -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
+          RELEASE_ZIP=$(find "$OUT" -type f -name "ipam-v${VERSION}-release.zip" -print -quit)
+          test -n "$UPGRADE_ZIP" || { echo "未找到升级包 ipam-v${VERSION}-upgrade.zip"; exit 1; }
+          test -n "$RELEASE_ZIP" || { echo "未找到发布包 ipam-v${VERSION}-release.zip"; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then
             # 同一版本号已有 Release：刷新压缩包与说明，并把版本标签移到本次提交
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
               -f sha="$GITHUB_SHA" -F force=true >/dev/null
-            gh release upload "$TAG" "$ZIP" --clobber
+            gh release upload "$TAG" "$UPGRADE_ZIP" "$RELEASE_ZIP" --clobber
             gh release edit "$TAG" --title "Nebula IPAM v${VERSION}" --notes-file RELEASE_NOTES.md
             echo "已更新既有 Release：$TAG"
           else
-            gh release create "$TAG" "$ZIP" \
+            gh release create "$TAG" "$UPGRADE_ZIP" "$RELEASE_ZIP" \
               --target "$GITHUB_SHA" \
               --title "Nebula IPAM v${VERSION}" \
               --notes-file RELEASE_NOTES.md

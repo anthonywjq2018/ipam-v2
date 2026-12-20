@@ -237,8 +237,9 @@ python run.py            # 默认 0.0.0.0:8765，可用环境变量 IPAM_PORT �
 > 注意：32 位 Python 无法使用本包（显示 `32-bit` 时请改装 64 位 Python）。
 >
 > `wheels/` 体积较大，**不随 git 仓库分发**——从 GitHub 克隆的源码不含该目录，
-> 有网络时首次 `start.bat` 会自动改为在线安装；需要离线部署时，请在能上网的
-> 机器上用下面的命令生成后再随项目一起拷贝。
+> 有网络时首次 `start.bat` 会自动改为在线安装；需要离线部署时，直接下载
+> GitHub Releases 里的 `ipam-v<版本号>-release.zip`（云端构建时已内置 `wheels/`），
+> 或在能上网的机器上按下面的命令生成后再随项目一起拷贝。
 
 在能上网的机器上重新生成依赖包（`--python-version` 按目标机 Python 版本调整，
 多版本就多跑几次，wheel 文件名不同会自动共存）：
@@ -251,7 +252,8 @@ python -m pip download -r backend/requirements.txt -d wheels \
 > PyYAML 官方对最新版 Python（如 3.15）的预编译包发布滞后且无 MSVC 时源码
 > 安装必失败——`tools/build_pure_pyyaml_wheel.py` 可自制纯 Python 通用 wheel
 > （py3-none-any，任意版本可装），放入 wheels/ 再执行上面的 pip download
-> （加 `--find-links wheels`）即可。
+> （加 `--find-links wheels`）即可。也可以直接运行 `python tools/build_offline_wheels.py`，
+> 一次生成 Python 3.10~3.15 全套 `wheels/`（自动处理 PyYAML 纯 Python wheel）。
 
 ### 发布副本（版本目录）
 
@@ -290,14 +292,20 @@ git 历史。清单里带每个文件的 SHA-256，上传时逐个核对。把�
 ### 自动发布 Releases（GitHub Actions）
 
 推送到 `main` 分支（或在 Actions 页面手动运行 `Release` 工作流）后，GitHub Actions 会在
-云端自动执行 `tools/make_upgrade.py` 生成升级包，并发布到 GitHub Releases：
+云端自动生成离线依赖并打两种包发布到 GitHub Releases：
 
-- 标签与标题取 `backend/app/version.py` 的版本号（如 `v1.16.0`），资源文件为
-  `ipam-v<版本号>-upgrade.zip`；Release 说明取自本 README「更新记录」里对应版本的条目
-- 同一版本号已有 Release 时，会刷新其压缩包与说明并把标签移到本次提交，不新建重复标签；要发布新版本请先提升
-  `backend/app/version.py` 的 `APP_VERSION`（并同步 `frontend/index.html` 的资源版本）
-- 工作流文件为 `.github/workflows/release.yml`，全程在 GitHub 云端运行，本机无需安装或执行脚本
-- `wheels/` 不入库，因此云端打出的包不含离线依赖（与本地生成一致；需要离线包时按上文自行生成）
+- `ipam-v<版本号>-release.zip`：完整发布副本（程序文件 + `wheels/` 离线依赖 +
+  `release.json` + 《版本信息.txt》），解压后双击 `start.bat` 即可离线部署，用于全新环境
+- `ipam-v<版本号>-upgrade.zip`：升级包（内容相同，只是外面套一层 `ipam-v<版本号>/` 目录），
+  在旧版本「系统设置 → 版本升级」里上传
+- 标签与标题取 `backend/app/version.py` 的版本号（如 `v1.16.0`）；Release 说明取自本 README
+  「更新记录」里对应版本的条目
+- 同一版本号已有 Release 时，会刷新两个压缩包与说明并把标签移到本次提交，不新建重复标签；
+  要发布新版本请先提升 `backend/app/version.py` 的 `APP_VERSION`（并同步 `frontend/index.html` 的资源版本）
+- 工作流文件为 `.github/workflows/release.yml`：云端先用 `tools/build_offline_wheels.py`
+  生成 Python 3.10~3.15 · win_amd64 的 `wheels/`，再运行 `tools/make_release.py` 与
+  `tools/make_upgrade.py` 打包；全程在 GitHub 云端完成，本机无需安装依赖或执行脚本
+- `wheels/` 仍然不入 git：只作为构建产物临时生成并塞进 Release 资产，不进仓库历史
 
 ### 升级与数据库模式（SQLite / MySQL）
 
