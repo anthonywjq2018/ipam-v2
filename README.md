@@ -287,6 +287,18 @@ python tools/make_upgrade.py
 git 历史。清单里带每个文件的 SHA-256，上传时逐个核对。把这个 zip 上传到旧版本的
 「系统设置 → 版本升级」即可。
 
+### 自动发布 Releases（GitHub Actions）
+
+推送到 `main` 分支（或在 Actions 页面手动运行 `Release` 工作流）后，GitHub Actions 会在
+云端自动执行 `tools/make_upgrade.py` 生成升级包，并发布到 GitHub Releases：
+
+- 标签与标题取 `backend/app/version.py` 的版本号（如 `v1.16.0`），资源文件为
+  `ipam-v<版本号>-upgrade.zip`；Release 说明取自本 README「更新记录」里对应版本的条目
+- 同一版本号已有 Release 时，会刷新其压缩包与说明，不新建重复标签；要发布新版本请先提升
+  `backend/app/version.py` 的 `APP_VERSION`（并同步 `frontend/index.html` 的资源版本）
+- 工作流文件为 `.github/workflows/release.yml`，全程在 GitHub 云端运行，本机无需安装或执行脚本
+- `wheels/` 不入库，因此云端打出的包不含离线依赖（与本地生成一致；需要离线包时按上文自行生成）
+
 ### 升级与数据库模式（SQLite / MySQL）
 
 系统默认使用 SQLite；如果已经切换到 MySQL，升级会按当前实际运行的数据库模式处理：

@@ -1,0 +1,103 @@
+name: Release
+
+# 推送到 main 或手动触发时，自动构建升级包并发布到 GitHub Releases。
+# 版本号取自 backend/app/version.py，标签形如 v1.16.0。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read version
+        id: version
+        run: |
+          set -euo pipefail
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import sys
+          sys.path.insert(0, "tools")
+          from release_common import detect_version
+
+          print("version=" + detect_version())
+          PY
+
+      - name: Build upgrade zip
+        run: |
+          set -euo pipefail
+          python tools/make_upgrade.py --out dist
+          find dist -type f -name '*.zip' -ls
+
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools")
+          from release_common import detect_version, read_release_notes
+
+          version = detect_version()
+          summary, notes = read_release_notes(version)
+          lines = []
+          if summary:
+              lines += [f"**{summary}**", ""]
+          if notes:
+              lines += ["### 更新内容", ""]
+              lines += [f"- {n}" for n in notes]
+              lines.append("")
+          lines += [
+              "### 下载",
+              "",
+              f"- `ipam-v{version}-upgrade.zip`：升级包（程序文件 + `release.json` 文件校验清单 + 《版本信息.txt》）",
+              "",
+              "### 使用方式",
+              "",
+              f"- 全新部署：解压后进入 `ipam-v{version}/` 目录，双击 `start.bat`（离线依赖 `wheels/` 不随仓库分发，首次启动联网自动安装）",
+              "- 在线升级：在旧版本「系统设置 → 版本升级」里上传 `ipam-v{version}-upgrade.zip`",
+              "",
+              f"构建提交：`{os.environ.get('GITHUB_SHA', '')[:7]}`（分支 `{os.environ.get('GITHUB_REF_NAME', '')}`）",
+          ]
+          with open("RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP=$(find dist -type f -name "ipam-v${VERSION}-upgrade.zip" -print -quit)
+          test -n "$ZIP" || { echo "未找到升级包 ipam-v${VERSION}-upgrade.zip"; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 同一版本号已有 Release：刷新压缩包与说明（保持版本标签不变）
+            gh release upload "$TAG" "$ZIP" --clobber
+            gh release edit "$TAG" --title "Nebula IPAM v${VERSION}" --notes-file RELEASE_NOTES.md
+            echo "已更新既有 Release：$TAG"
+          else
+            gh release create "$TAG" "$ZIP" \
+              --target "$GITHUB_SHA" \
+              --title "Nebula IPAM v${VERSION}" \
+              --notes-file RELEASE_NOTES.md
+            echo "已创建 Release：$TAG"
+          fi
