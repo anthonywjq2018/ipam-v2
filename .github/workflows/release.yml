@@ -19,12 +19,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -71,7 +71,7 @@ jobs:
               "### 使用方式",
               "",
               f"- 全新部署：解压后进入 `ipam-v{version}/` 目录，双击 `start.bat`（离线依赖 `wheels/` 不随仓库分发，首次启动联网自动安装）",
-              "- 在线升级：在旧版本「系统设置 → 版本升级」里上传 `ipam-v{version}-upgrade.zip`",
+              f"- 在线升级：在旧版本「系统设置 → 版本升级」里上传 `ipam-v{version}-upgrade.zip`",
               "",
               f"构建提交：`{os.environ.get('GITHUB_SHA', '')[:7]}`（分支 `{os.environ.get('GITHUB_REF_NAME', '')}`）",
           ]
